@@ -38,9 +38,9 @@ REJECT = (
     ("self_alias_mismatch", "type A = i64; fn f() -> self::A { false }",
      b"E0308", b"expected `i64`"),
     ("self_not_outer_alias", "type A = i32; mod m { fn f() -> self::A { 3 } }",
-     b"E0425", b"type alias declared in this module"),
+     b"E0412", b"type alias declared in this module"),
     ("self_not_bare_primitive", "fn f() -> self::i32 { 3 }",
-     b"E0425", b"type alias declared in this module"),
+     b"E0412", b"type alias declared in this module"),
     ("self_alias_cycle", "type A = B; type B = A; fn f() -> self::A { 3 }",
      b"E0391", b"cyclic type alias"),
 )

@@ -50,7 +50,7 @@
 use crate::ast::{AssignTarget, EnumVariant, Expr, File, FnItem, Item, MatchArm, Pattern, Stmt, Vis};
 use crate::driver::{Crate, LoadedModule};
 use crate::error::{RsaError, RsaResult};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 /// Hand-lowered `std::env::args().count()` helper (see module docs).
@@ -435,6 +435,7 @@ const ARITH_REM_U_HELPER: &str = r#"fn rsa_rem_raw_u(a: u64, b: u64) -> u64 {
 /// Cluster 7 closing (muse 47039; sa_sys_exit landed sci main
 /// 20e6e650, muse 46980 option (b)): the arithmetic panic path.
 /// Writes `PANIC: code=<N>` to stderr, then exits 101 like rustc.
+/// Cluster 10 (muse 47092) reuses it for Vec index OOB (code 32).
 /// Probed in /home/hatch/clxxi-probe/p_stderr.sla (plugin + Rust
 /// CLI): build RC=0, run RC=101, stdout empty, stderr the code line.
 /// `msg`/`len` come from the STR_PTR/STR_LEN macros on a literal
@@ -548,11 +549,12 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
         // STR_PTR/STR_LEN macros, which arrive via sa_std/string.sa.
         out.push_str("@import \"sa_std/string.sa\"\n");
     }
-    if cx.uses_arith_div || cx.uses_arith_rem {
+    if cx.uses_arith_div || cx.uses_arith_rem || !cx.index_elem_tys.is_empty() {
         // Cluster 7 closing (muse 47039): the arith panic helper
         // needs sa_io_write_all/sa_io_stderr (io.sai), sa_sys_exit
         // (os/process.sai) and the STR_PTR/STR_LEN macros
-        // (string.sa, unless already imported above).
+        // (string.sa, unless already imported above). Cluster 10
+        // (muse 47092) reuses the same path for index OOB (code 32).
         out.push_str("@import \"sa_std/io/io.sai\"\n@import \"sa_std/os/process.sai\"\n");
         if !cx.uses_str_view {
             out.push_str("@import \"sa_std/string.sa\"\n");
@@ -584,6 +586,7 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     if cx.uses_print || cx.uses_args || cx.uses_format || cx.uses_option || cx.uses_result
         || cx.uses_vec || cx.uses_str || cx.uses_str_view || cx.uses_str_wrap
         || cx.uses_arith_div || cx.uses_arith_rem
+        || !cx.index_elem_tys.is_empty()
         || !pkg_imports.is_empty()
     {
         out.push('\n');
@@ -640,10 +643,11 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
             out.push('\n');
         }
     }
-    if cx.uses_arith_div || cx.uses_arith_rem {
+    if cx.uses_arith_div || cx.uses_arith_rem || !cx.index_elem_tys.is_empty() {
         // Cluster 7 closing (muse 47039): the shared panic path,
         // emitted once whenever any arith helper is present; SLA
-        // accepts unused fns.
+        // accepts unused fns. Cluster 10 (muse 47092) reuses it
+        // for the index helpers below.
         out.push_str(ARITH_PANIC_HELPER);
         out.push('\n');
     }
@@ -667,6 +671,15 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
         }
         out.push_str(ARITH_REM_U_HELPER);
         out.push('\n');
+    }
+    if !cx.index_elem_tys.is_empty() {
+        // Cluster 10 (muse 47092): one bounds-checked index
+        // helper per element type (see `index_helper`); SLA
+        // accepts unused fns.
+        for elem in &cx.index_elem_tys {
+            out.push_str(&index_helper(elem));
+            out.push('\n');
+        }
     }
     out.push_str(&body);
     Ok(out)
@@ -1968,6 +1981,13 @@ pub(crate) struct Cx {
     /// `rsa_rem_raw_i{bits}` / `rsa_rem_raw_u` panic helpers (see
     /// `arith_rem_helper`).
     uses_arith_rem: bool,
+    /// Cluster 10 (muse 47092): SLA element types of `Vec<T>` index
+    /// reads (`v[i]` in value position) that lower to the
+    /// bounds-checked `rsa_index_vec_<T>` helpers (see
+    /// `index_helper`). Collected by the scan pass (a superset: any
+    /// position, since the borrow pass may create value-position
+    /// guard/cell reads from `&v[i]` / `&mut v[i]`).
+    index_elem_tys: BTreeSet<String>,
     /// (module path, item name) -> info. Fns, structs and enums share
     /// one table: SLA has a single flat namespace, so a fn and a
     /// struct with the same mangled name would collide there.
@@ -2050,6 +2070,7 @@ impl Cx {
             uses_fmt_debug_string: false,
             uses_arith_div: false,
             uses_arith_rem: false,
+            index_elem_tys: BTreeSet::new(),
             items: HashMap::new(),
             mod_vis: HashMap::new(),
             aliases: HashMap::new(),
@@ -3089,6 +3110,19 @@ impl Cx {
         let ret_is_str = f.ret.as_deref().map(ty_is_str).unwrap_or(false);
         for s in &f.body {
             self.scan_str_view_stmt(s, &kinds, cur, ret_is_str);
+        }
+        // Cluster 10 (muse 47092): collect the SLA element types
+        // of Vec index reads, so the bounds-checked helpers can be
+        // emitted (see `index_helper`). Superset: any position —
+        // the borrow pass creates value-position guard/cell reads
+        // from `&v[i]` / `&mut v[i]`, which the desugar rewrites.
+        let tys = collect_local_tys(f, cur, self);
+        let mut elem_tys = BTreeSet::new();
+        scan_index_elem_stmts(&f.body, &tys, cur, self, &mut elem_tys);
+        for t in elem_tys {
+            if let Ok(mapped) = map_ty(&t, "index scan", cur, self) {
+                self.index_elem_tys.insert(mapped);
+            }
         }
     }
 
@@ -4307,6 +4341,16 @@ fn expr_is_int(e: &Expr, cur: &[String], cx: &Cx) -> bool {
                 // integers by construction.
                 if p.starts_with("rsa_div_raw") || p.starts_with("rsa_rem_raw") {
                     return true;
+                }
+                // Cluster 10: the index helpers return their
+                // element type; the sanitized suffix is the SLA
+                // type name, so an int suffix proves an integer
+                // result (other suffixes are not integers).
+                if let Some(suffix) = p.strip_prefix("rsa_index_vec_") {
+                    return matches!(
+                        suffix,
+                        "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64"
+                    );
                 }
                 if let Ok(Resolved::Local(mangled)) = cx.resolve_name(cur, p) {
                     if let Some(Some(ret)) = cx.fn_ret(&mangled) {
@@ -12278,6 +12322,410 @@ fn desugar_arith(f: &mut FnItem, fname: &str, cur: &[String], cx: &Cx) {
     desugar_arith_stmts(&mut f.body, fname, &tys, cur, cx);
 }
 
+/// Cluster 10 (muse 47092): the element type of a `Vec<T>` type
+/// string (through one borrow, for `&Vec<T>`), or None. Arrays
+/// (`[T; N]`) are not handled — their index reads pass through
+/// unchecked (registered v1 limitation).
+fn vec_elem_ty(ty: &str) -> Option<String> {
+    let n = norm_ty(ty);
+    let n = strip_borrow(&n).map(|(_, i)| i.to_string()).unwrap_or(n);
+    if let Some((base, args)) = split_generic(&n) {
+        if base == "Vec" && args.len() == 1 {
+            return Some(args[0].clone());
+        }
+    }
+    None
+}
+
+/// Cluster 10: the `Vec<T>` / `&Vec<T>` type of an expression used
+/// as an index receiver, if provable. An `Index` receiver resolves
+/// through the inner read (`v[i]` on a `Vec<Vec<T>>` is a `Vec<T>`),
+/// so nested reads resolve too. Field receivers are unprovable
+/// here (struct field types are not tracked by `collect_local_tys`),
+/// so `p.v[i]` passes through unchecked.
+fn index_recv_vec_ty(
+    e: &Expr,
+    tys: &HashMap<String, String>,
+    cur: &[String],
+    cx: &Cx,
+) -> Option<String> {
+    match e {
+        Expr::Path(p) => tys.get(p).cloned(),
+        Expr::Deref(inner) => {
+            let t = index_recv_vec_ty(inner, tys, cur, cx)?;
+            let n = norm_ty(&t);
+            strip_borrow(&n).map(|(_, i)| i.to_string())
+        }
+        Expr::Ref { inner, .. } => {
+            let t = index_recv_vec_ty(inner, tys, cur, cx)?;
+            Some(format!("&{t}"))
+        }
+        Expr::Call { func, .. } => {
+            if let Expr::Path(p) = func.as_ref() {
+                if let Ok(Resolved::Local(mangled)) = cx.resolve_name(cur, p) {
+                    if let Some(Some(ret)) = cx.fn_ret(&mangled) {
+                        return Some(norm_ty(&ret));
+                    }
+                }
+            }
+            None
+        }
+        Expr::Index { recv, .. } => {
+            let vt = index_recv_vec_ty(recv, tys, cur, cx)?;
+            vec_elem_ty(&vt)
+        }
+        _ => None,
+    }
+}
+
+/// Cluster 10: the bounds-checked index helper name for one SLA
+/// element type, e.g. `rsa_index_vec_i32` for `i32`,
+/// `rsa_index_vec_Str` for `Str`. Non-alphanumeric chars in the
+/// type become `_` (`Vec<i32>` -> `Vec_i32_`).
+fn index_helper_name(elem_sla: &str) -> String {
+    let mut san = String::new();
+    for ch in elem_sla.chars() {
+        if ch.is_alphanumeric() {
+            san.push(ch);
+        } else {
+            san.push('_');
+        }
+    }
+    format!("rsa_index_vec_{san}")
+}
+
+/// Cluster 10: `v[i]` on a `Vec<T>` lowers to this helper, which
+/// bounds-checks before the read: on OOB it writes
+/// `PANIC: code=32` (the SLA index-trap code, preserved like the
+/// cluster-7 codes) to stderr and exits 101 via `sa_sys_exit`,
+/// like rustc. The plain SLA read would trap 32 and exit 160
+/// (128 + 32). Probed in /home/hatch/cluster10-probe/p_idx_u64.sla
+/// (plugin binary): OOB build 0 / run 101 / stderr the code line;
+/// in-bounds reads print through.
+fn index_helper(elem_sla: &str) -> String {
+    format!(
+        "fn {name}(v: &Vec<{elem}>, i: u64) -> {elem} {{\n    if i >= v.len() {{ rsa_arith_panic(STR_PTR(\"PANIC: code=32\\n\"), STR_LEN(\"PANIC: code=32\\n\")); }};\n    return v[i];\n}}",
+        name = index_helper_name(elem_sla),
+        elem = elem_sla
+    )
+}
+
+/// Cluster 10: build the bounds-checked call for one Vec index
+/// read. The receiver is passed by borrow (`&v`, or as-is when it
+/// already is one — a `&Vec<T>` parameter, a `(&v)` reborrow, or a
+/// `(*r)` deref of a borrow, whose borrow itself is the argument).
+fn index_call(recv: Expr, idx: Expr, vt: &str, elem_sla: &str) -> Expr {
+    let arg = match &recv {
+        Expr::Deref(inner) => (**inner).clone(),
+        _ => {
+            if norm_ty(vt).starts_with('&') {
+                recv
+            } else {
+                Expr::Ref {
+                    mutable: false,
+                    inner: Box::new(recv),
+                }
+            }
+        }
+    };
+    Expr::Call {
+        func: Box::new(Expr::Path(index_helper_name(elem_sla))),
+        ty_args: Vec::new(),
+        args: vec![arg, idx],
+    }
+}
+
+/// Cluster 10: collect the Rust element types of Vec index reads
+/// in statements (any position — a superset of what the desugar
+/// rewrites, since the borrow pass may create value-position
+/// guard/cell reads from `&v[i]` / `&mut v[i]`).
+fn scan_index_elem_stmts(
+    stmts: &[Stmt],
+    tys: &HashMap<String, String>,
+    cur: &[String],
+    cx: &Cx,
+    out: &mut BTreeSet<String>,
+) {
+    for st in stmts {
+        match st {
+            Stmt::Let {
+                init: Some(e), ..
+            } => scan_index_elem_expr(e, tys, cur, cx, out),
+            Stmt::Return(Some(e)) => scan_index_elem_expr(e, tys, cur, cx, out),
+            Stmt::Expr(e) => scan_index_elem_expr(e, tys, cur, cx, out),
+            Stmt::Assign { target, value } => {
+                scan_index_elem_expr(value, tys, cur, cx, out);
+                match target {
+                    AssignTarget::Field { recv, .. } => {
+                        scan_index_elem_expr(recv, tys, cur, cx, out)
+                    }
+                    AssignTarget::Index { recv, idx } => {
+                        scan_index_elem_expr(recv, tys, cur, cx, out);
+                        scan_index_elem_expr(idx, tys, cur, cx, out);
+                    }
+                    AssignTarget::Deref(x) => scan_index_elem_expr(x, tys, cur, cx, out),
+                    AssignTarget::Path(_) => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn scan_index_elem_expr(
+    e: &Expr,
+    tys: &HashMap<String, String>,
+    cur: &[String],
+    cx: &Cx,
+    out: &mut BTreeSet<String>,
+) {
+    match e {
+        Expr::Index { recv, idx } => {
+            if let Some(vt) = index_recv_vec_ty(recv, tys, cur, cx) {
+                if let Some(elem) = vec_elem_ty(&vt) {
+                    out.insert(elem);
+                }
+            }
+            scan_index_elem_expr(recv, tys, cur, cx, out);
+            scan_index_elem_expr(idx, tys, cur, cx, out);
+        }
+        Expr::Binary(_, l, r) | Expr::Range(l, r) => {
+            scan_index_elem_expr(l, tys, cur, cx, out);
+            scan_index_elem_expr(r, tys, cur, cx, out);
+        }
+        Expr::Call { func, args, .. } => {
+            scan_index_elem_expr(func, tys, cur, cx, out);
+            for a in args {
+                scan_index_elem_expr(a, tys, cur, cx, out);
+            }
+        }
+        Expr::MethodCall { recv, args, .. } => {
+            scan_index_elem_expr(recv, tys, cur, cx, out);
+            for a in args {
+                scan_index_elem_expr(a, tys, cur, cx, out);
+            }
+        }
+        Expr::Unary(_, x)
+        | Expr::Deref(x)
+        | Expr::Ref { inner: x, .. }
+        | Expr::Field { recv: x, .. }
+        | Expr::Cast(x, _)
+        | Expr::Try(x) => {
+            scan_index_elem_expr(x, tys, cur, cx, out);
+        }
+        Expr::Block(stmts) => scan_index_elem_stmts(stmts, tys, cur, cx, out),
+        Expr::If { cond, then, els } => {
+            scan_index_elem_expr(cond, tys, cur, cx, out);
+            scan_index_elem_stmts(then, tys, cur, cx, out);
+            if let Some(els) = els {
+                scan_index_elem_expr(els, tys, cur, cx, out);
+            }
+        }
+        Expr::While { cond, body } => {
+            scan_index_elem_expr(cond, tys, cur, cx, out);
+            scan_index_elem_stmts(body, tys, cur, cx, out);
+        }
+        Expr::For { iter, body, .. } => {
+            scan_index_elem_expr(iter, tys, cur, cx, out);
+            scan_index_elem_stmts(body, tys, cur, cx, out);
+        }
+        Expr::Loop(stmts) => scan_index_elem_stmts(stmts, tys, cur, cx, out),
+        Expr::Match { scrutinee, arms } => {
+            scan_index_elem_expr(scrutinee, tys, cur, cx, out);
+            for arm in arms {
+                scan_index_elem_stmts(&arm.stmts, tys, cur, cx, out);
+                if let Some(t) = &arm.tail {
+                    scan_index_elem_expr(t, tys, cur, cx, out);
+                }
+            }
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                scan_index_elem_expr(v, tys, cur, cx, out);
+            }
+        }
+        Expr::BuiltinPrint { args, .. } => {
+            for a in args {
+                scan_index_elem_expr(a, tys, cur, cx, out);
+            }
+        }
+        Expr::Tuple(es) | Expr::Array(es) => {
+            for x in es {
+                scan_index_elem_expr(x, tys, cur, cx, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Cluster 10 (muse 47092): Vec index reads in value position
+/// lower to the bounds-checked `rsa_index_vec_<T>` helpers (see
+/// `index_helper`): the plain SLA read traps 32 and exits 160,
+/// rustc exits 101. Runs after the borrow desugar so its
+/// guard/cell reads are checked too. Place-position reads are
+/// never rewritten: `&v[i]` stays direct (its guard carries the
+/// check), and a method receiver (`vv[i].push(..)`) or assignment
+/// target (`v[i] = ..`) must keep the place (rewriting it would
+/// push/assign through a by-value copy). Unprovable receivers
+/// (struct fields, calls, arrays, String) pass through unchecked
+/// (registered v1 limitations).
+fn desugar_index_bounds(f: &mut FnItem, cur: &[String], cx: &Cx) {
+    let tys = collect_local_tys(f, cur, cx);
+    desugar_index_stmts(&mut f.body, &tys, cur, cx);
+}
+
+fn desugar_index_stmts(
+    stmts: &mut [Stmt],
+    tys: &HashMap<String, String>,
+    cur: &[String],
+    cx: &Cx,
+) {
+    for st in stmts {
+        match st {
+            Stmt::Let {
+                init: Some(e), ..
+            } => desugar_index_expr(e, false, tys, cur, cx),
+            Stmt::Return(Some(e)) => desugar_index_expr(e, false, tys, cur, cx),
+            Stmt::Expr(e) => desugar_index_expr(e, false, tys, cur, cx),
+            Stmt::Assign { target, value } => {
+                desugar_index_expr(value, false, tys, cur, cx);
+                match target {
+                    AssignTarget::Field { recv, .. } => {
+                        desugar_index_expr(recv, true, tys, cur, cx)
+                    }
+                    AssignTarget::Index { recv, idx } => {
+                        desugar_index_expr(recv, true, tys, cur, cx);
+                        desugar_index_expr(idx, false, tys, cur, cx);
+                    }
+                    AssignTarget::Deref(x) => {
+                        desugar_index_expr(x, true, tys, cur, cx)
+                    }
+                    AssignTarget::Path(_) => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn desugar_index_expr(
+    e: &mut Expr,
+    place: bool,
+    tys: &HashMap<String, String>,
+    cur: &[String],
+    cx: &Cx,
+) {
+    match e {
+        Expr::Index { recv, idx } => {
+            // Resolve the element type from the ORIGINAL receiver
+            // (before recursing, like desugar_arith computes its
+            // type first). Place-position reads are never rewritten.
+            let resolved = if place {
+                None
+            } else {
+                index_recv_vec_ty(recv, tys, cur, cx).and_then(|vt| {
+                    vec_elem_ty(&vt).and_then(|elem| {
+                        map_ty(&elem, "index desugar", cur, cx)
+                            .ok()
+                            .map(|elem_sla| (vt, elem_sla))
+                    })
+                })
+            };
+            // Rewrite nested reads first: the receiver is a value
+            // read here (a place receiver propagates `place`), the
+            // index always is.
+            desugar_index_expr(recv, place, tys, cur, cx);
+            desugar_index_expr(idx, false, tys, cur, cx);
+            if let Some((vt, elem_sla)) = resolved {
+                // Only Path / Deref / Ref receivers: a call receiver
+                // would borrow a temporary (`&f()`), and a nested
+                // index receiver has become a call by now.
+                let recv_ok = matches!(
+                    recv.as_ref(),
+                    Expr::Path(_) | Expr::Deref(_) | Expr::Ref { .. }
+                );
+                if !recv_ok {
+                    return;
+                }
+                let old = std::mem::replace(e, Expr::Bool(false));
+                if let Expr::Index { recv, idx } = old {
+                    *e = index_call(*recv, *idx, &vt, &elem_sla);
+                }
+            }
+        }
+        Expr::Binary(_, l, r) | Expr::Range(l, r) => {
+            desugar_index_expr(l, false, tys, cur, cx);
+            desugar_index_expr(r, false, tys, cur, cx);
+        }
+        Expr::Call { func, args, .. } => {
+            desugar_index_expr(func, false, tys, cur, cx);
+            for a in args {
+                desugar_index_expr(a, false, tys, cur, cx);
+            }
+        }
+        Expr::MethodCall { recv, args, .. } => {
+            // The receiver is a place (a mutating method would
+            // push/assign through a by-value copy if the read were
+            // rewritten); only the arguments are values.
+            desugar_index_expr(recv, true, tys, cur, cx);
+            for a in args {
+                desugar_index_expr(a, false, tys, cur, cx);
+            }
+        }
+        Expr::Unary(_, x) | Expr::Cast(x, _) | Expr::Try(x) => {
+            desugar_index_expr(x, false, tys, cur, cx);
+        }
+        Expr::Deref(x) | Expr::Field { recv: x, .. } => {
+            desugar_index_expr(x, place, tys, cur, cx);
+        }
+        Expr::Ref { inner, .. } => {
+            desugar_index_expr(inner, true, tys, cur, cx);
+        }
+        Expr::Block(stmts) => desugar_index_stmts(stmts, tys, cur, cx),
+        Expr::If { cond, then, els } => {
+            desugar_index_expr(cond, false, tys, cur, cx);
+            desugar_index_stmts(then, tys, cur, cx);
+            if let Some(els) = els {
+                desugar_index_expr(els, false, tys, cur, cx);
+            }
+        }
+        Expr::While { cond, body } => {
+            desugar_index_expr(cond, false, tys, cur, cx);
+            desugar_index_stmts(body, tys, cur, cx);
+        }
+        Expr::For { iter, body, .. } => {
+            desugar_index_expr(iter, false, tys, cur, cx);
+            desugar_index_stmts(body, tys, cur, cx);
+        }
+        Expr::Loop(stmts) => desugar_index_stmts(stmts, tys, cur, cx),
+        Expr::Match { scrutinee, arms } => {
+            desugar_index_expr(scrutinee, false, tys, cur, cx);
+            for arm in arms {
+                desugar_index_stmts(&mut arm.stmts, tys, cur, cx);
+                if let Some(t) = arm.tail.as_mut() {
+                    desugar_index_expr(t, false, tys, cur, cx);
+                }
+            }
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                desugar_index_expr(v, false, tys, cur, cx);
+            }
+        }
+        Expr::BuiltinPrint { args, .. } => {
+            for a in args {
+                desugar_index_expr(a, false, tys, cur, cx);
+            }
+        }
+        Expr::Tuple(es) | Expr::Array(es) => {
+            for x in es {
+                desugar_index_expr(x, false, tys, cur, cx);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn desugar_arith_stmts(
     stmts: &mut [Stmt],
     fname: &str,
@@ -12596,6 +13044,11 @@ fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<Str
     // ordinary locals downstream.
     let str_kinds = collect_local_strs(&f_owned, cur, cx);
     desugar_borrows(&mut f_owned, mangled, cur, cx, &str_kinds)?;
+    // Cluster 10 (muse 47092): Vec index reads get a bounds check
+    // (panic code 32 preserved, exit 101 via rsa_arith_panic).
+    // Runs after the borrow desugar so its guard/cell reads are
+    // checked too; `&v[i]` place reads are never rewritten.
+    desugar_index_bounds(&mut f_owned, cur, cx);
     let f = &f_owned;
     let locals = collect_locals(f);
     // S07 fix: which locals the frontend can prove are strings.
@@ -13539,7 +13992,10 @@ fn lower_expr(
             // plainly (casts, format! copies and matches included).
             // Cluster 7 (muse 44732, extended muse 44811): same
             // treatment for the per-width div/rem panic helpers built
-            // by `desugar_arith`.
+            // by `desugar_arith`. Cluster 10 (muse 47092): same
+            // treatment for the Vec index bounds helpers built by
+            // `desugar_index_bounds` (arity 2: the borrow + the
+            // u64 index).
             Expr::Path(p)
                 if p == "rsa_fmt_int_base"
                     || p == "rsa_fmt_pad_str"
@@ -13547,13 +14003,17 @@ fn lower_expr(
                     || p == "rsa_debug_str"
                     || p == "rsa_debug_string"
                     || p.starts_with("rsa_div_raw")
-                    || p.starts_with("rsa_rem_raw") =>
+                    || p.starts_with("rsa_rem_raw")
+                    || p.starts_with("rsa_index_vec_") =>
             {
                 let want = match p.as_str() {
                     "rsa_fmt_int_base" => 7,
                     "rsa_fmt_pad_str" | "rsa_fmt_pad_string" => 4,
                     "rsa_debug_str" | "rsa_debug_string" => 1,
-                    _ if p.starts_with("rsa_div_raw") || p.starts_with("rsa_rem_raw") => 2,
+                    _ if p.starts_with("rsa_div_raw")
+                        || p.starts_with("rsa_rem_raw")
+                        || p.starts_with("rsa_index_vec_") =>
+                        2,
                     _ => unreachable!(),
                 };
                 if args.len() != want {
@@ -14990,7 +15450,7 @@ mod tests {
             "fn first_pos(v: &Vec<i32>) -> i32 { if v.len() > 0 && v[0] > 0 { return 1; } return 0; }\nfn main() -> i32 { let v: Vec<i32> = Vec::new(); println!(\"{}\", first_pos(&v)); return 0; }",
         );
         assert!(
-            sla.contains("if (if (v.len() > 0) { (v[0] > 0) } else { false }) {"),
+            sla.contains("if (if (v.len() > 0) { (rsa_index_vec_i32(v, 0) > 0) } else { false }) {"),
             "{sla}"
         );
         assert!(!sla.contains("&&"), "{sla}");
@@ -15387,6 +15847,37 @@ mod tests {
         let sla = emit_sla(&f).unwrap();
         assert!(sla.contains("__m4_cell_0"), "{sla}");
         assert!(sla.contains("v[0] = __m4_cell_0"), "{sla}");
+    }
+
+
+    #[test]
+    fn cluster10_index_borrow_guard_read_is_checked() {
+        // Cluster 10 (muse 47092): `let r = &v[0]` still lowers
+        // direct as `&v[0]` (the borrow stays a place), but the
+        // guard read the borrow pass inserts goes through the
+        // helper, so an OOB guard read exits 101 too (B1
+        // k_and_guard_index2, same code 32, is a side effect).
+        let f = parse_source(
+            "fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); v.push(10); let r = &v[0]; println!(\"{}\", *r); return 0; }",
+        )
+        .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("__ib_guard_0"), "{sla}");
+        assert!(sla.contains("&v[0]"), "{sla}");
+        assert!(sla.contains("rsa_index_vec_i32(&v, 0)"), "{sla}");
+    }
+
+    #[test]
+    fn cluster10_index_write_stays_direct() {
+        // Cluster 10 (muse 47092): an index write `v[0] = 42`
+        // is out of scope (registered v1 limitation) and stays a
+        // direct place write, while the later read goes through
+        // the helper.
+        let sla = emit(
+            "fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); v.push(1); v[0] = 42; println!(\"{}\", v[0]); return 0; }",
+        );
+        assert!(sla.contains("v[0] = 42;"), "{sla}");
+        assert!(sla.contains("rsa_index_vec_i32(&v, 0)"), "{sla}");
     }
 
     #[test]
@@ -16045,14 +16536,60 @@ mod tests {
     #[test]
     fn borrow_of_vec_index_read_lowers() {
         // D11 Step 1 (muse 41011/41012): index read through a
-        // `&Vec<i32>` parameter lowers verbatim.
+        // `&Vec<i32>` parameter. Cluster 10 (muse 47092): the
+        // value-position read lowers to the bounds-checked helper
+        // (the parameter is already a borrow, so no `&` is added).
         let f = parse_source(
             "fn first(v: &Vec<i32>) -> i32 { return v[0]; } fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); v.push(10); v.push(20); println!(\"{}\", first(&v)); return 0; }",
         )
         .unwrap();
         let sla = emit_sla(&f).unwrap();
         assert!(sla.contains("fn first(v: &Vec<i32>) -> i32 {"), "{sla}");
-        assert!(sla.contains("v[0]"), "{sla}");
+        assert!(sla.contains("rsa_index_vec_i32(v, 0)"), "{sla}");
+    }
+
+
+    #[test]
+    fn cluster10_oob_index_lowers_to_bounds_helper() {
+        // Cluster 10 (muse 47092): B9 ok_vec_oob_lit shape — the
+        // value-position read `v[5]` lowers to the bounds-checked
+        // helper, which exits 101 on OOB (rustc) instead of the
+        // plain SLA trap 32 / exit 160.
+        let sla = emit(
+            "fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); v.push(1); println!(\"{}\", v[5]); return 0; }",
+        );
+        assert!(sla.contains("rsa_index_vec_i32(&v, 5)"), "{sla}");
+        assert!(!sla.contains("v[5]"), "{sla}");
+        assert!(
+            sla.contains("fn rsa_index_vec_i32(v: &Vec<i32>, i: u64) -> i32 {"),
+            "{sla}"
+        );
+        assert!(sla.contains("PANIC: code=32"), "{sla}");
+        assert!(sla.contains("@import \"sa_std/os/process.sai\""), "{sla}");
+    }
+
+    #[test]
+    fn cluster10_string_index_lowers_to_str_helper() {
+        // Cluster 10 (muse 47092): a `Vec<String>` index read
+        // lowers to the `Str` helper (SLA-mapped element type).
+        let sla = emit(
+            "fn main() -> i32 { let mut v: Vec<String> = Vec::new(); v.push(String::from(\"hello\")); println!(\"{}\", v[0]); return 0; }",
+        );
+        assert!(sla.contains("rsa_index_vec_Str(&v, 0)"), "{sla}");
+        assert!(
+            sla.contains("fn rsa_index_vec_Str(v: &Vec<Str>, i: u64) -> Str {"),
+            "{sla}"
+        );
+    }
+
+    #[test]
+    fn cluster10_len_var_index_lowers_to_helper() {
+        // Cluster 10 (muse 47092): a `len()`-derived index
+        // (`v[n - 1]`) lowers through the helper too.
+        let sla = emit(
+            "fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); v.push(1); v.push(2); let n = v.len(); println!(\"{}\", v[n - 1]); return 0; }",
+        );
+        assert!(sla.contains("rsa_index_vec_i32(&v, (n - 1))"), "{sla}");
     }
 
     #[test]
@@ -16742,7 +17279,9 @@ mod tests {
         assert!(sla.contains("let v: Vec<i32> = Vec::new();"), "{sla}");
         assert!(sla.contains("v.push(10);"), "{sla}");
         assert!(sla.contains("v.len()"), "{sla}");
-        assert!(sla.contains("v[0]"), "{sla}");
+        // Cluster 10 (muse 47092): the value-position read lowers
+        // to the bounds-checked helper.
+        assert!(sla.contains("rsa_index_vec_i32(&v, 0)"), "{sla}");
     }
 
     #[test]

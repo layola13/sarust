@@ -396,10 +396,13 @@ const FMT_DEBUG_STRING_HELPER: &str = r#"fn rsa_debug_string(s: String) -> Strin
 /// Cluster 7 div/rem helpers (muse 44732, extended muse 44811),
 /// probed in /media/vdb/ruili/cluster7/probe/q_panic.sla,
 /// s_u64div.sla, p_mindiv.sla, p_mindiv32.sla and p_minrem.sla.
-/// SLA `panic(N)` writes `PANIC: code=<N>` to stderr and exits
-/// 128 + (N & 0x7F); the codes extend the frozen mir2sa line's 18xx
-/// arithmetic panic block (1801/1802/1803 were add/sub/mul overflow;
-/// 1804/1805 div/rem-by-zero, 1806/1807 div/rem MIN/-1 overflow).
+/// The codes extend the frozen mir2sa line's 18xx arithmetic panic
+/// block (1801/1802/1803 were add/sub/mul overflow; 1804/1805
+/// div/rem-by-zero, 1806/1807 div/rem MIN/-1 overflow). The panic path
+/// is `rsa_arith_panic` (see below): it writes `PANIC: code=<N>` to
+/// stderr via `sa_io_write_all` and exits 101 via `sa_sys_exit` — SLA
+/// `panic(N)` alone cannot exit 101 (its exit formula is
+/// 128 + (N & 0x7F)), so the helpers never call it.
 /// Signed helpers are emitted per width (i8/i16/i32/i64) so the
 /// MIN/-1 check can name the width's MIN: the helper takes i64
 /// params (callers store narrow values in 64-bit slots, so a narrow
@@ -420,7 +423,7 @@ fn arith_min_expr(bits: u32) -> &'static str {
 
 fn arith_div_helper(bits: u32) -> String {
     format!(
-        "fn rsa_div_raw_i{bits}(a: i64, b: i64) -> i64 {{\n    if b == 0 {{ panic(1804); }};\n    if b == -1 {{ if a == {min} {{ panic(1806); }}; }};\n    return a / b;\n}}",
+        "fn rsa_div_raw_i{bits}(a: i64, b: i64) -> i64 {{\n    if b == 0 {{ rsa_arith_panic(STR_PTR(\"PANIC: code=1804\\n\"), STR_LEN(\"PANIC: code=1804\\n\")); }};\n    if b == -1 {{ if a == {min} {{ rsa_arith_panic(STR_PTR(\"PANIC: code=1806\\n\"), STR_LEN(\"PANIC: code=1806\\n\")); }}; }};\n    return a / b;\n}}",
         bits = bits,
         min = arith_min_expr(bits),
     )
@@ -428,20 +431,33 @@ fn arith_div_helper(bits: u32) -> String {
 
 fn arith_rem_helper(bits: u32) -> String {
     format!(
-        "fn rsa_rem_raw_i{bits}(a: i64, b: i64) -> i64 {{\n    if b == 0 {{ panic(1805); }};\n    if b == -1 {{ if a == {min} {{ panic(1807); }}; }};\n    return a % b;\n}}",
+        "fn rsa_rem_raw_i{bits}(a: i64, b: i64) -> i64 {{\n    if b == 0 {{ rsa_arith_panic(STR_PTR(\"PANIC: code=1805\\n\"), STR_LEN(\"PANIC: code=1805\\n\")); }};\n    if b == -1 {{ if a == {min} {{ rsa_arith_panic(STR_PTR(\"PANIC: code=1807\\n\"), STR_LEN(\"PANIC: code=1807\\n\")); }}; }};\n    return a % b;\n}}",
         bits = bits,
         min = arith_min_expr(bits),
     )
 }
 
 const ARITH_DIV_U_HELPER: &str = r#"fn rsa_div_raw_u(a: u64, b: u64) -> u64 {
-    if b == 0 { panic(1804); };
+    if b == 0 { rsa_arith_panic(STR_PTR("PANIC: code=1804\n"), STR_LEN("PANIC: code=1804\n")); };
     return a / b;
 }"#;
 
 const ARITH_REM_U_HELPER: &str = r#"fn rsa_rem_raw_u(a: u64, b: u64) -> u64 {
-    if b == 0 { panic(1805); };
+    if b == 0 { rsa_arith_panic(STR_PTR("PANIC: code=1805\n"), STR_LEN("PANIC: code=1805\n")); };
     return a % b;
+}"#;
+
+/// Cluster 7 closing (muse 47039; sa_sys_exit landed sci main
+/// 20e6e650, muse 46980 option (b)): the arithmetic panic path.
+/// Writes `PANIC: code=<N>` to stderr, then exits 101 like rustc.
+/// Probed in /home/hatch/clxxi-probe/p_stderr.sla (plugin + Rust
+/// CLI): build RC=0, run RC=101, stdout empty, stderr the code line.
+/// `msg`/`len` come from the STR_PTR/STR_LEN macros on a literal
+/// (sa_std/string.sa); `sa_io_write_all`/`sa_io_stderr` from
+/// sa_std/io/io.sai, `sa_sys_exit` from sa_std/os/process.sai.
+const ARITH_PANIC_HELPER: &str = r#"fn rsa_arith_panic(msg: ptr, len: u64) -> void {
+    sa_io_write_all(sa_io_stderr(), msg, len);
+    sa_sys_exit(101);
 }"#;
 
 pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
@@ -568,6 +584,16 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
         // STR_PTR/STR_LEN macros, which arrive via sa_std/string.sa.
         out.push_str("@import \"sa_std/string.sa\"\n");
     }
+    if cx.uses_arith_div || cx.uses_arith_rem {
+        // Cluster 7 closing (muse 47039): the arith panic helper
+        // needs sa_io_write_all/sa_io_stderr (io.sai), sa_sys_exit
+        // (os/process.sai) and the STR_PTR/STR_LEN macros
+        // (string.sa, unless already imported above).
+        out.push_str("@import \"sa_std/io/io.sai\"\n@import \"sa_std/os/process.sai\"\n");
+        if !cx.uses_str_view {
+            out.push_str("@import \"sa_std/string.sa\"\n");
+        }
+    }
     if cx.uses_args {
         out.push_str("@import \"sla_std/wrap/env.sla\"\n");
     }
@@ -593,6 +619,7 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     }
     if cx.uses_print || cx.uses_args || cx.uses_format || cx.uses_option || cx.uses_result
         || cx.uses_vec || cx.uses_str || cx.uses_str_view || cx.uses_str_wrap
+        || cx.uses_arith_div || cx.uses_arith_rem
         || !pkg_imports.is_empty()
     {
         out.push('\n');
@@ -648,6 +675,13 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
             out.push_str(FMT_DEBUG_STRING_HELPER);
             out.push('\n');
         }
+    }
+    if cx.uses_arith_div || cx.uses_arith_rem {
+        // Cluster 7 closing (muse 47039): the shared panic path,
+        // emitted once whenever any arith helper is present; SLA
+        // accepts unused fns.
+        out.push_str(ARITH_PANIC_HELPER);
+        out.push('\n');
     }
     if cx.uses_arith_div {
         // Cluster 7 (muse 44732, extended muse 44811): one signed
@@ -15189,7 +15223,11 @@ mod tests {
             "fn d(a: i32, b: i32) -> i32 { return a / b; } fn main() -> i32 { println!(\"{}\", d(10, 0)); return 0; }",
         );
         assert!(sla.contains("fn rsa_div_raw_i32(a: i64, b: i64) -> i64"), "{sla}");
-        assert!(sla.contains("panic(1804)"), "{sla}");
+        assert!(sla.contains("rsa_arith_panic(STR_PTR(\"PANIC: code=1804\\n\"), STR_LEN(\"PANIC: code=1804\\n\"))"), "{sla}");
+        assert!(sla.contains("fn rsa_arith_panic(msg: ptr, len: u64) -> void"), "{sla}");
+        assert!(sla.contains("@import \"sa_std/os/process.sai\""), "{sla}");
+        assert!(sla.contains("@import \"sa_std/io/io.sai\""), "{sla}");
+        assert!(sla.contains("sa_sys_exit(101)"), "{sla}");
         assert!(sla.contains("(((rsa_div_raw_i32(a, b) as i64) << 32) >> 32)"), "{sla}");
         assert!(!sla.contains("return (a / b);"), "{sla}");
     }
@@ -15201,7 +15239,7 @@ mod tests {
             "fn d(a: i32, b: i32) -> i32 { return a % b; } fn main() -> i32 { println!(\"{}\", d(10, 0)); return 0; }",
         );
         assert!(sla.contains("fn rsa_rem_raw_i32(a: i64, b: i64) -> i64"), "{sla}");
-        assert!(sla.contains("panic(1805)"), "{sla}");
+        assert!(sla.contains("rsa_arith_panic(STR_PTR(\"PANIC: code=1805\\n\"), STR_LEN(\"PANIC: code=1805\\n\"))"), "{sla}");
         assert!(sla.contains("return rsa_rem_raw_i32(a, b);"), "{sla}");
         assert!(!sla.contains("return (a % b);"), "{sla}");
     }
@@ -15226,7 +15264,7 @@ mod tests {
             "fn d(a: i32, b: i32) -> i32 { return a / b; } fn main() -> i32 { println!(\"{}\", d(10, 0)); return 0; }",
         );
         assert!(sla.contains("fn rsa_div_raw_i32(a: i64, b: i64) -> i64"), "{sla}");
-        assert!(sla.contains("if a == (0 - 2147483647 - 1) { panic(1806); }"), "{sla}");
+        assert!(sla.contains("if a == (0 - 2147483647 - 1) { rsa_arith_panic(STR_PTR(\"PANIC: code=1806\\n\"), STR_LEN(\"PANIC: code=1806\\n\")); }"), "{sla}");
     }
 
     // Cluster 7 (muse 44811): i64 MIN%-1 panics 1807 in the
@@ -15237,7 +15275,7 @@ mod tests {
             "fn d(a: i64, b: i64) -> i64 { return a % b; } fn main() -> i32 { println!(\"{}\", d(10, 0)); return 0; }",
         );
         assert!(sla.contains("fn rsa_rem_raw_i64(a: i64, b: i64) -> i64"), "{sla}");
-        assert!(sla.contains("if a == (-9223372036854775807 - 1) { panic(1807); }"), "{sla}");
+        assert!(sla.contains("if a == (-9223372036854775807 - 1) { rsa_arith_panic(STR_PTR(\"PANIC: code=1807\\n\"), STR_LEN(\"PANIC: code=1807\\n\")); }"), "{sla}");
     }
 
     // Cluster 7: u32 `/` uses the signed i32 helper (values are

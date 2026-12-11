@@ -1,0 +1,10 @@
+name	rustc_diagnostic	r2a_diagnostic
+sa_index_i32	E0277	the type `Vec<i32>` cannot be indexed by `i32` (rustc E0277)
+sa_len_as_i32	E0308	mismatched types: expected `i32`, found `usize` (rustc E0308)
+sa_lit_overflow	literal out of range for `i32`	literal out of range for `i32`
+sa_neg_unsigned	E0600	cannot apply unary operator `-` to type `u32` (rustc E0600)
+sa_private_field	E0616	field `a` of struct `S` is private (rustc E0616)
+sa_return_ref_param_mismatch	E0106	missing lifetime specifier: this function's return type contains a borrowed value, but the signature does not say which parameter it is borrowed from (rustc E0106)
+sa_string_to_str_param	E0308	mismatched types: expected `&str`, found `String` (rustc E0308)
+sa_type_arg	E0308	mismatched types: expected `i64`, found `i32` (rustc E0308)
+sa_type_i32_i64	E0308	mismatched types: expected `i64`, found `i32` (rustc E0308)

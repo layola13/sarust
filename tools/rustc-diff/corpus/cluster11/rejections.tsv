@@ -1,0 +1,2 @@
+name	rustc_diagnostic	r2a_diagnostic
+d11_alias_borrow	E0106	type alias 'R' target '& i32' contains a reference without a lifetime specifier (rustc E0106: missing lifetime specifier); references in type aliases are rejected in rust2asm v1 because lifetimes are out of the subset

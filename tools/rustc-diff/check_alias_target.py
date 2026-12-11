@@ -40,7 +40,7 @@ def main():
     for name, source, alias, missing in REJECT:
         source = (source + '\nfn main() { println!("healthy"); }\n').encode()
         expected = f"type alias `{alias}`: cannot find type `{missing}`".encode()
-        cases.append((name, source, b"E0425", expected))
+        cases.append((name, source, b"E0412", expected))
     passed = 0
     for name, source, rust_reason, rsa_reason in cases:
         try:

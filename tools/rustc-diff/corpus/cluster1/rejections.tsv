@@ -1,0 +1,15 @@
+name	rustc_diagnostic	r2a_diagnostic
+g3_collect_then_push	E0502	cannot borrow 's' as mutable because it is also borrowed as immutable (rustc E0502): collected views 'v' of 's' is still live
+g3_cursor_live_move	E0505	cannot move out of 's' because it is borrowed (rustc E0505): split iterator 'it' of 's' is still live
+g3_cursor_passed_to_fn	E0505	cannot move out of 's' because it is borrowed (rustc E0505): split iterator 'it' of 's' is still live
+g3_forloop_push	E0502	cannot borrow 's' as mutable because it is also borrowed as immutable (rustc E0502): split iterator of 's' in the for loop is still live
+g3l2_derived_then_push	E0502	cannot borrow 's' as mutable because it is also borrowed as immutable (rustc E0502): derived borrow 'a' of 's' is still live
+k_uaf_reassign_print	E0506	cannot assign to `s` while borrow `r` is still live (rustc E0506): shared borrow 'r' of 's' is still live
+sa_move_while_borrowed	E0505	cannot move out of 's' because it is borrowed (rustc E0505): shared borrow 'r' of 's' is still live
+sa_moved_in_branch	E0382	use of moved value: 's' (rustc E0382)
+sa_ref_string_then_clear	E0506	cannot assign to `s` while borrow `r` is still live (rustc E0506): shared borrow 'r' of 's' is still live
+sa_struct_field_move_then_use	E0382	use of moved value: 'w.s' (rustc E0382)
+sa_uam_loop	E0382	use of moved value: 'v' (rustc E0382)
+sa_uam_struct	E0382	use of moved value: 'p.a' (rustc E0382)
+sa_uam_vec_fn_i32	E0382	use of moved value: 'v' (rustc E0382)
+tuple_mixed	E0382	use of moved value: 'm.__tuple_1' (rustc E0382)

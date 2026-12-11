@@ -1,0 +1,4 @@
+name	rustc_diagnostic	r2a_diagnostic
+own_move_no_mut_param	E0596	cannot borrow `v` as mutable, as it is not declared as mutable (rustc E0596)
+sa_push_immut_vec	E0596	cannot borrow `v` as mutable, as it is not declared as mutable (rustc E0596)
+sa_split_next_immut	E0596	cannot borrow `it` as mutable, as it is not declared as mutable (rustc E0596)

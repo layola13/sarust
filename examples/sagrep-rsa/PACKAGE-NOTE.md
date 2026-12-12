@@ -176,3 +176,12 @@ refreshed: 2026-12-12 19:00:12 CST on 25027, source dir /media/vdb/ruili/sagrep-
 - driver branch on sarust remote: rust2asm-i-fold-output-50061 34e784d5004d6982fdc67d485c57d994c8956670 (ls-remote verified); lib 557/557
 - current readings per RESULT-50061.md: match15 15/15 + recursive 9/9 + -i 13/15 (2 registered DIFF) + prefix 14/14 + --files 8/8 + stdin 18/18 vs base + edge 105/105 vs base; 100MB plain output 1.270s (rg 0.217s, 5.9x), -i output 1.831s (rg 0.368s, 5.0x), plain -c 0.868s (rg 0.165s, 5.3x), -i -c 1.069s (rg 0.365s, 2.9x), plain -n 1.930s (rg 0.316s, 6.1x), same-round round-robin min of 5 under load 7.4-11.8; 100MB no-match plain -c 0.919s (base >180s timeout, fused-scan bound fix); still slower than rg
 - excluded as before: corpora, binaries, *.o, caches
+
+## refresh12 (muse 50125)
+refreshed: 2026-12-12 19:45:10 CST on 25027, source dir /media/vdb/ruili/sagrep-rsa
+- sagrep.rsa unchanged: 864 lines, md5 77a86552ff0926f17d7bf2ee73358327
+- sagrep.sla replaced with emitted SLA from rust2asm-c-scan-50125 4e1202273b30659904f44501e1cd95a6959e6adb (single-needle fused hit scan merged into memchr pass, inline part view): 1627 lines, md5 80bf16c94aa0f9f5377d16548a9c665d
+- RESULT-50125.md added: 118 lines, md5 99ad2870565ea82123cf03a964488a43 (-c scan record; read-in is the largest -c term, in sci runtime, registered)
+- driver branch on sarust remote: rust2asm-c-scan-50125 4e1202273b30659904f44501e1cd95a6959e6adb (ls-remote verified); lib 558/558
+- current readings per RESULT-50125.md: match15 15/15 + recursive 9/9 + -i 13/15 (2 registered DIFF) + prefix 14/14 + --files 8/8 + stdin 18/18 vs base + edge 105/105 vs base + corner 1080/1080 vs base; 100MB plain -c 0.866s (rg 0.165s, 5.2x), -i -c 1.019s (rg 0.316s, 3.2x), plain output 1.421s (rg 0.216s, 6.6x), -i output 1.974s (rg 0.367s, 5.4x), plain -n 2.076s (rg 0.370s, 5.6x), no-match plain -c 0.847s, same-round round-robin min of 5 under load 13.7-12.5; still slower than rg
+- excluded as before: corpora, binaries, *.o, caches

@@ -735,9 +735,9 @@ fn is_hidden_name(name: Str) -> bool {
                 }
             };
         };
-        let part: Str = str_slice(__s09_part_src, __s09_part_start, __s09_part_src.len);
+        let part: Str = Str { ptr: __s09_part_src.ptr + __s09_part_start, len: __s09_part_src.len - __s09_part_start };
         if __s09_part_idx >= 0 {
-            part = str_slice(__s09_part_src, __s09_part_start, __s09_part_idx as u64);
+            part = Str { ptr: __s09_part_src.ptr + __s09_part_start, len: __s09_part_idx as u64 - __s09_part_start };
             __s09_part_start = __s09_part_idx as u64 + __s09_part_sep.len;
         } else {
             __s09_part_done = 1;
@@ -794,9 +794,9 @@ fn collapse_last_slash_run(path: Str) -> Str {
                 }
             };
         };
-        let part: Str = str_slice(__s09_part_src_2, __s09_part_start_2, __s09_part_src_2.len);
+        let part: Str = Str { ptr: __s09_part_src_2.ptr + __s09_part_start_2, len: __s09_part_src_2.len - __s09_part_start_2 };
         if __s09_part_idx_2 >= 0 {
-            part = str_slice(__s09_part_src_2, __s09_part_start_2, __s09_part_idx_2 as u64);
+            part = Str { ptr: __s09_part_src_2.ptr + __s09_part_start_2, len: __s09_part_idx_2 as u64 - __s09_part_start_2 };
             __s09_part_start_2 = __s09_part_idx_2 as u64 + __s09_part_sep_2.len;
         } else {
             __s09_part_done_2 = 1;
@@ -848,9 +848,9 @@ fn collapse_last_slash_run(path: Str) -> Str {
                 }
             };
         };
-        let seg: Str = str_slice(__s09_seg_src_3, __s09_seg_start_3, __s09_seg_src_3.len);
+        let seg: Str = Str { ptr: __s09_seg_src_3.ptr + __s09_seg_start_3, len: __s09_seg_src_3.len - __s09_seg_start_3 };
         if __s09_seg_idx_3 >= 0 {
-            seg = str_slice(__s09_seg_src_3, __s09_seg_start_3, __s09_seg_idx_3 as u64);
+            seg = Str { ptr: __s09_seg_src_3.ptr + __s09_seg_start_3, len: __s09_seg_idx_3 as u64 - __s09_seg_start_3 };
             __s09_seg_start_3 = __s09_seg_idx_3 as u64 + __s09_seg_sep_3.len;
         } else {
             __s09_seg_done_3 = 1;
@@ -880,9 +880,9 @@ fn maybe_strip_dot(path: Str, strip: bool) -> Str {
         let __s09_part_done_4: u64 = 0;
         while __s09_part_done_4 == 0 {
             let __s09_part_idx_4 = rsa_str_index_of(__s09_part_src_4, __s09_part_sep_4, __s09_part_start_4);
-            let part: Str = str_slice(__s09_part_src_4, __s09_part_start_4, __s09_part_src_4.len);
+            let part: Str = Str { ptr: __s09_part_src_4.ptr + __s09_part_start_4, len: __s09_part_src_4.len - __s09_part_start_4 };
             if __s09_part_idx_4 >= 0 {
-                part = str_slice(__s09_part_src_4, __s09_part_start_4, __s09_part_idx_4 as u64);
+                part = Str { ptr: __s09_part_src_4.ptr + __s09_part_start_4, len: __s09_part_idx_4 as u64 - __s09_part_start_4 };
                 __s09_part_start_4 = __s09_part_idx_4 as u64 + __s09_part_sep_4.len;
             } else {
                 __s09_part_done_4 = 1;
@@ -933,57 +933,44 @@ fn scan_folded(text: Str, pattern: Str, name: Str, show_prefix: bool, show_numbe
     let __s09_fline_nfirst_5: u64 = 0;
     if __s09_fline_ndl_5.len > 0 { __s09_fline_nfirst_5 = __s09_fline_nview_5[0] as u64; };
     let __s09_fline_nbcast_5: u64 = __s09_fline_nfirst_5 * __s09_fline_ones_5;
+    let __s09_fline_mok_5: u64 = 0;
+    if __s09_fline_ndl_5.len > 0 {
+        __s09_fline_mok_5 = 1;
+        let __s09_fline_mj_5: u64 = 0;
+        while __s09_fline_mj_5 < __s09_fline_ndl_5.len {
+            if __s09_fline_nview_5[__s09_fline_mj_5] == 10 { __s09_fline_mok_5 = 0; };
+            __s09_fline_mj_5 = __s09_fline_mj_5 + 1;
+        }
+    };
+    let __s09_fline_mhlast_5: u64 = 0;
+    if __s09_fline_ndl_5.len <= __s09_fline_src_5.len { __s09_fline_mhlast_5 = __s09_fline_src_5.len - __s09_fline_ndl_5.len; } else { __s09_fline_mok_5 = 0; };
     while __s09_fline_start_5 < __s09_fline_src_5.len {
         let __s09_fline_idx_5: i64 = -1 as i64;
-        if __s09_fline_start_5 < __s09_fline_src_5.len {
-            let __s09_fline_wi_5: u64 = __s09_fline_start_5 / 8;
-            while __s09_fline_wi_5 < __s09_fline_words_5 && __s09_fline_idx_5 < 0 {
-                let __s09_fline_v_5 = __s09_fline_w_5[__s09_fline_wi_5] ^ __s09_fline_bcast_5;
-                let __s09_fline_m_5 = (__s09_fline_v_5 - __s09_fline_ones_5) & (0 - __s09_fline_v_5 - 1) & __s09_fline_hi_5;
-                if __s09_fline_m_5 != 0 {
-                    let __s09_fline_i_5: u64 = __s09_fline_wi_5 * 8;
-                    if __s09_fline_i_5 < __s09_fline_start_5 { __s09_fline_i_5 = __s09_fline_start_5; };
-                    let __s09_fline_end_5: u64 = __s09_fline_wi_5 * 8 + 8;
-                    while __s09_fline_i_5 < __s09_fline_end_5 && __s09_fline_idx_5 < 0 {
-                        if __s09_fline_view_5[__s09_fline_i_5] == 10 { __s09_fline_idx_5 = __s09_fline_i_5 as i64; };
-                        __s09_fline_i_5 = __s09_fline_i_5 + 1;
-                    }
-                };
-                __s09_fline_wi_5 = __s09_fline_wi_5 + 1;
-            }
-            if __s09_fline_idx_5 < 0 {
-                let __s09_fline_i_5: u64 = __s09_fline_words_5 * 8;
+        let __s09_fline_hit_5: u64 = 0;
+        if __s09_fline_ndl_5.len == 0 { __s09_fline_hit_5 = 1; };
+        let __s09_fline_wi_5: u64 = __s09_fline_start_5 / 8;
+        while __s09_fline_wi_5 < __s09_fline_words_5 && __s09_fline_idx_5 < 0 {
+            let __s09_fline_v_5 = __s09_fline_w_5[__s09_fline_wi_5] ^ __s09_fline_bcast_5;
+            let __s09_fline_m_5 = (__s09_fline_v_5 - __s09_fline_ones_5) & (0 - __s09_fline_v_5 - 1) & __s09_fline_hi_5;
+            if __s09_fline_m_5 != 0 {
+                let __s09_fline_i_5: u64 = __s09_fline_wi_5 * 8;
                 if __s09_fline_i_5 < __s09_fline_start_5 { __s09_fline_i_5 = __s09_fline_start_5; };
-                while __s09_fline_i_5 < __s09_fline_src_5.len && __s09_fline_idx_5 < 0 {
+                let __s09_fline_end_5: u64 = __s09_fline_wi_5 * 8 + 8;
+                while __s09_fline_i_5 < __s09_fline_end_5 && __s09_fline_idx_5 < 0 {
                     if __s09_fline_view_5[__s09_fline_i_5] == 10 { __s09_fline_idx_5 = __s09_fline_i_5 as i64; };
                     __s09_fline_i_5 = __s09_fline_i_5 + 1;
                 }
             };
-        };
-        let __s09_fline_pstart_5: u64 = __s09_fline_start_5;
-        let __s09_fline_pend_5: u64 = __s09_fline_src_5.len;
-        if __s09_fline_idx_5 >= 0 {
-            __s09_fline_pend_5 = __s09_fline_idx_5 as u64;
-            __s09_fline_start_5 = __s09_fline_idx_5 as u64 + __s09_fline_sep_5.len;
-        } else {
-            __s09_fline_start_5 = __s09_fline_src_5.len;
-        };
-        let fline: Str = str_slice(__s09_fline_src_5, __s09_fline_pstart_5, __s09_fline_pend_5);
-        let __s09_fline_hit_5: u64 = 0;
-        if __s09_fline_ndl_5.len == 0 { __s09_fline_hit_5 = 1; };
-        if __s09_fline_ndl_5.len > 0 && __s09_fline_ndl_5.len <= __s09_fline_pend_5 - __s09_fline_pstart_5 {
-            let __s09_fline_hlast_5: u64 = __s09_fline_pend_5 - __s09_fline_ndl_5.len;
-            let __s09_fline_hwi_5: u64 = __s09_fline_pstart_5 / 8;
-            while __s09_fline_hwi_5 < __s09_fline_words_5 && __s09_fline_hwi_5 * 8 <= __s09_fline_hlast_5 && __s09_fline_hit_5 == 0 {
-                let __s09_fline_hv_5 = __s09_fline_w_5[__s09_fline_hwi_5] ^ __s09_fline_nbcast_5;
+            if __s09_fline_mok_5 == 1 && __s09_fline_hit_5 == 0 {
+                let __s09_fline_hv_5 = __s09_fline_w_5[__s09_fline_wi_5] ^ __s09_fline_nbcast_5;
                 let __s09_fline_hm_5 = (__s09_fline_hv_5 - __s09_fline_ones_5) & (0 - __s09_fline_hv_5 - 1) & __s09_fline_hi_5;
                 if __s09_fline_hm_5 != 0 {
-                    let __s09_fline_hii_5: u64 = __s09_fline_hwi_5 * 8;
-                    if __s09_fline_hii_5 < __s09_fline_pstart_5 { __s09_fline_hii_5 = __s09_fline_pstart_5; };
-                    let __s09_fline_hiend_5: u64 = __s09_fline_hwi_5 * 8 + 8;
-                    if __s09_fline_hiend_5 > __s09_fline_hlast_5 + 1 { __s09_fline_hiend_5 = __s09_fline_hlast_5 + 1; };
+                    let __s09_fline_hii_5: u64 = __s09_fline_wi_5 * 8;
+                    if __s09_fline_hii_5 < __s09_fline_start_5 { __s09_fline_hii_5 = __s09_fline_start_5; };
+                    let __s09_fline_hiend_5: u64 = __s09_fline_wi_5 * 8 + 8;
+                    if __s09_fline_idx_5 >= 0 && __s09_fline_hiend_5 > __s09_fline_idx_5 as u64 { __s09_fline_hiend_5 = __s09_fline_idx_5 as u64; };
                     while __s09_fline_hii_5 < __s09_fline_hiend_5 && __s09_fline_hit_5 == 0 {
-                        if __s09_fline_view_5[__s09_fline_hii_5] as u64 == __s09_fline_nfirst_5 {
+                        if __s09_fline_view_5[__s09_fline_hii_5] as u64 == __s09_fline_nfirst_5 && __s09_fline_hii_5 <= __s09_fline_mhlast_5 {
                             let __s09_fline_hj_5: u64 = 1;
                             let __s09_fline_hok_5: bool = true;
                             while __s09_fline_hj_5 < __s09_fline_ndl_5.len {
@@ -994,24 +981,35 @@ fn scan_folded(text: Str, pattern: Str, name: Str, show_prefix: bool, show_numbe
                         __s09_fline_hii_5 = __s09_fline_hii_5 + 1;
                     }
                 };
-                __s09_fline_hwi_5 = __s09_fline_hwi_5 + 1;
-            }
-            if __s09_fline_hit_5 == 0 {
-                let __s09_fline_hii_5: u64 = __s09_fline_words_5 * 8;
-                if __s09_fline_hii_5 < __s09_fline_pstart_5 { __s09_fline_hii_5 = __s09_fline_pstart_5; };
-                while __s09_fline_hii_5 <= __s09_fline_hlast_5 && __s09_fline_hit_5 == 0 {
-                    if __s09_fline_view_5[__s09_fline_hii_5] as u64 == __s09_fline_nfirst_5 {
-                        let __s09_fline_hj_5: u64 = 1;
-                        let __s09_fline_hok_5: bool = true;
-                        while __s09_fline_hj_5 < __s09_fline_ndl_5.len {
-                            if __s09_fline_view_5[__s09_fline_hii_5 + __s09_fline_hj_5] != __s09_fline_nview_5[__s09_fline_hj_5] { __s09_fline_hok_5 = false; __s09_fline_hj_5 = __s09_fline_ndl_5.len; } else { __s09_fline_hj_5 = __s09_fline_hj_5 + 1; };
-                        }
-                        if __s09_fline_hok_5 { __s09_fline_hit_5 = 1; };
-                    };
-                    __s09_fline_hii_5 = __s09_fline_hii_5 + 1;
-                }
             };
+            __s09_fline_wi_5 = __s09_fline_wi_5 + 1;
+        }
+        if __s09_fline_idx_5 < 0 {
+            let __s09_fline_i_5: u64 = __s09_fline_words_5 * 8;
+            if __s09_fline_i_5 < __s09_fline_start_5 { __s09_fline_i_5 = __s09_fline_start_5; };
+            while __s09_fline_i_5 < __s09_fline_src_5.len && __s09_fline_idx_5 < 0 {
+                if __s09_fline_view_5[__s09_fline_i_5] == 10 {
+                    __s09_fline_idx_5 = __s09_fline_i_5 as i64;
+                } else if __s09_fline_mok_5 == 1 && __s09_fline_hit_5 == 0 && __s09_fline_view_5[__s09_fline_i_5] as u64 == __s09_fline_nfirst_5 && __s09_fline_i_5 <= __s09_fline_mhlast_5 {
+                    let __s09_fline_hj_5: u64 = 1;
+                    let __s09_fline_hok_5: bool = true;
+                    while __s09_fline_hj_5 < __s09_fline_ndl_5.len {
+                        if __s09_fline_view_5[__s09_fline_i_5 + __s09_fline_hj_5] != __s09_fline_nview_5[__s09_fline_hj_5] { __s09_fline_hok_5 = false; __s09_fline_hj_5 = __s09_fline_ndl_5.len; } else { __s09_fline_hj_5 = __s09_fline_hj_5 + 1; };
+                    }
+                    if __s09_fline_hok_5 { __s09_fline_hit_5 = 1; };
+                };
+                __s09_fline_i_5 = __s09_fline_i_5 + 1;
+            }
         };
+        let __s09_fline_pstart_5: u64 = __s09_fline_start_5;
+        let __s09_fline_pend_5: u64 = __s09_fline_src_5.len;
+        if __s09_fline_idx_5 >= 0 {
+            __s09_fline_pend_5 = __s09_fline_idx_5 as u64;
+            __s09_fline_start_5 = __s09_fline_idx_5 as u64 + __s09_fline_sep_5.len;
+        } else {
+            __s09_fline_start_5 = __s09_fline_src_5.len;
+        };
+        let fline: Str = Str { ptr: __s09_fline_src_5.ptr + __s09_fline_pstart_5, len: __s09_fline_pend_5 - __s09_fline_pstart_5 };
         lineno = (lineno + 1);
         if (__s09_fline_hit_5 == 1) {
             hits = (hits + 1);
@@ -1078,57 +1076,44 @@ fn scan(text: Str, pattern: Str, name: Str, show_prefix: bool, show_numbers: boo
     let __s09_line_nfirst_6: u64 = 0;
     if __s09_line_ndl_6.len > 0 { __s09_line_nfirst_6 = __s09_line_nview_6[0] as u64; };
     let __s09_line_nbcast_6: u64 = __s09_line_nfirst_6 * __s09_line_ones_6;
+    let __s09_line_mok_6: u64 = 0;
+    if __s09_line_ndl_6.len > 0 {
+        __s09_line_mok_6 = 1;
+        let __s09_line_mj_6: u64 = 0;
+        while __s09_line_mj_6 < __s09_line_ndl_6.len {
+            if __s09_line_nview_6[__s09_line_mj_6] == 10 { __s09_line_mok_6 = 0; };
+            __s09_line_mj_6 = __s09_line_mj_6 + 1;
+        }
+    };
+    let __s09_line_mhlast_6: u64 = 0;
+    if __s09_line_ndl_6.len <= __s09_line_src_6.len { __s09_line_mhlast_6 = __s09_line_src_6.len - __s09_line_ndl_6.len; } else { __s09_line_mok_6 = 0; };
     while __s09_line_start_6 < __s09_line_src_6.len {
         let __s09_line_idx_6: i64 = -1 as i64;
-        if __s09_line_start_6 < __s09_line_src_6.len {
-            let __s09_line_wi_6: u64 = __s09_line_start_6 / 8;
-            while __s09_line_wi_6 < __s09_line_words_6 && __s09_line_idx_6 < 0 {
-                let __s09_line_v_6 = __s09_line_w_6[__s09_line_wi_6] ^ __s09_line_bcast_6;
-                let __s09_line_m_6 = (__s09_line_v_6 - __s09_line_ones_6) & (0 - __s09_line_v_6 - 1) & __s09_line_hi_6;
-                if __s09_line_m_6 != 0 {
-                    let __s09_line_i_6: u64 = __s09_line_wi_6 * 8;
-                    if __s09_line_i_6 < __s09_line_start_6 { __s09_line_i_6 = __s09_line_start_6; };
-                    let __s09_line_end_6: u64 = __s09_line_wi_6 * 8 + 8;
-                    while __s09_line_i_6 < __s09_line_end_6 && __s09_line_idx_6 < 0 {
-                        if __s09_line_view_6[__s09_line_i_6] == 10 { __s09_line_idx_6 = __s09_line_i_6 as i64; };
-                        __s09_line_i_6 = __s09_line_i_6 + 1;
-                    }
-                };
-                __s09_line_wi_6 = __s09_line_wi_6 + 1;
-            }
-            if __s09_line_idx_6 < 0 {
-                let __s09_line_i_6: u64 = __s09_line_words_6 * 8;
+        let __s09_line_hit_6: u64 = 0;
+        if __s09_line_ndl_6.len == 0 { __s09_line_hit_6 = 1; };
+        let __s09_line_wi_6: u64 = __s09_line_start_6 / 8;
+        while __s09_line_wi_6 < __s09_line_words_6 && __s09_line_idx_6 < 0 {
+            let __s09_line_v_6 = __s09_line_w_6[__s09_line_wi_6] ^ __s09_line_bcast_6;
+            let __s09_line_m_6 = (__s09_line_v_6 - __s09_line_ones_6) & (0 - __s09_line_v_6 - 1) & __s09_line_hi_6;
+            if __s09_line_m_6 != 0 {
+                let __s09_line_i_6: u64 = __s09_line_wi_6 * 8;
                 if __s09_line_i_6 < __s09_line_start_6 { __s09_line_i_6 = __s09_line_start_6; };
-                while __s09_line_i_6 < __s09_line_src_6.len && __s09_line_idx_6 < 0 {
+                let __s09_line_end_6: u64 = __s09_line_wi_6 * 8 + 8;
+                while __s09_line_i_6 < __s09_line_end_6 && __s09_line_idx_6 < 0 {
                     if __s09_line_view_6[__s09_line_i_6] == 10 { __s09_line_idx_6 = __s09_line_i_6 as i64; };
                     __s09_line_i_6 = __s09_line_i_6 + 1;
                 }
             };
-        };
-        let __s09_line_pstart_6: u64 = __s09_line_start_6;
-        let __s09_line_pend_6: u64 = __s09_line_src_6.len;
-        if __s09_line_idx_6 >= 0 {
-            __s09_line_pend_6 = __s09_line_idx_6 as u64;
-            __s09_line_start_6 = __s09_line_idx_6 as u64 + __s09_line_sep_6.len;
-        } else {
-            __s09_line_start_6 = __s09_line_src_6.len;
-        };
-        let line: Str = str_slice(__s09_line_src_6, __s09_line_pstart_6, __s09_line_pend_6);
-        let __s09_line_hit_6: u64 = 0;
-        if __s09_line_ndl_6.len == 0 { __s09_line_hit_6 = 1; };
-        if __s09_line_ndl_6.len > 0 && __s09_line_ndl_6.len <= __s09_line_pend_6 - __s09_line_pstart_6 {
-            let __s09_line_hlast_6: u64 = __s09_line_pend_6 - __s09_line_ndl_6.len;
-            let __s09_line_hwi_6: u64 = __s09_line_pstart_6 / 8;
-            while __s09_line_hwi_6 < __s09_line_words_6 && __s09_line_hwi_6 * 8 <= __s09_line_hlast_6 && __s09_line_hit_6 == 0 {
-                let __s09_line_hv_6 = __s09_line_w_6[__s09_line_hwi_6] ^ __s09_line_nbcast_6;
+            if __s09_line_mok_6 == 1 && __s09_line_hit_6 == 0 {
+                let __s09_line_hv_6 = __s09_line_w_6[__s09_line_wi_6] ^ __s09_line_nbcast_6;
                 let __s09_line_hm_6 = (__s09_line_hv_6 - __s09_line_ones_6) & (0 - __s09_line_hv_6 - 1) & __s09_line_hi_6;
                 if __s09_line_hm_6 != 0 {
-                    let __s09_line_hii_6: u64 = __s09_line_hwi_6 * 8;
-                    if __s09_line_hii_6 < __s09_line_pstart_6 { __s09_line_hii_6 = __s09_line_pstart_6; };
-                    let __s09_line_hiend_6: u64 = __s09_line_hwi_6 * 8 + 8;
-                    if __s09_line_hiend_6 > __s09_line_hlast_6 + 1 { __s09_line_hiend_6 = __s09_line_hlast_6 + 1; };
+                    let __s09_line_hii_6: u64 = __s09_line_wi_6 * 8;
+                    if __s09_line_hii_6 < __s09_line_start_6 { __s09_line_hii_6 = __s09_line_start_6; };
+                    let __s09_line_hiend_6: u64 = __s09_line_wi_6 * 8 + 8;
+                    if __s09_line_idx_6 >= 0 && __s09_line_hiend_6 > __s09_line_idx_6 as u64 { __s09_line_hiend_6 = __s09_line_idx_6 as u64; };
                     while __s09_line_hii_6 < __s09_line_hiend_6 && __s09_line_hit_6 == 0 {
-                        if __s09_line_view_6[__s09_line_hii_6] as u64 == __s09_line_nfirst_6 {
+                        if __s09_line_view_6[__s09_line_hii_6] as u64 == __s09_line_nfirst_6 && __s09_line_hii_6 <= __s09_line_mhlast_6 {
                             let __s09_line_hj_6: u64 = 1;
                             let __s09_line_hok_6: bool = true;
                             while __s09_line_hj_6 < __s09_line_ndl_6.len {
@@ -1139,24 +1124,35 @@ fn scan(text: Str, pattern: Str, name: Str, show_prefix: bool, show_numbers: boo
                         __s09_line_hii_6 = __s09_line_hii_6 + 1;
                     }
                 };
-                __s09_line_hwi_6 = __s09_line_hwi_6 + 1;
-            }
-            if __s09_line_hit_6 == 0 {
-                let __s09_line_hii_6: u64 = __s09_line_words_6 * 8;
-                if __s09_line_hii_6 < __s09_line_pstart_6 { __s09_line_hii_6 = __s09_line_pstart_6; };
-                while __s09_line_hii_6 <= __s09_line_hlast_6 && __s09_line_hit_6 == 0 {
-                    if __s09_line_view_6[__s09_line_hii_6] as u64 == __s09_line_nfirst_6 {
-                        let __s09_line_hj_6: u64 = 1;
-                        let __s09_line_hok_6: bool = true;
-                        while __s09_line_hj_6 < __s09_line_ndl_6.len {
-                            if __s09_line_view_6[__s09_line_hii_6 + __s09_line_hj_6] != __s09_line_nview_6[__s09_line_hj_6] { __s09_line_hok_6 = false; __s09_line_hj_6 = __s09_line_ndl_6.len; } else { __s09_line_hj_6 = __s09_line_hj_6 + 1; };
-                        }
-                        if __s09_line_hok_6 { __s09_line_hit_6 = 1; };
-                    };
-                    __s09_line_hii_6 = __s09_line_hii_6 + 1;
-                }
             };
+            __s09_line_wi_6 = __s09_line_wi_6 + 1;
+        }
+        if __s09_line_idx_6 < 0 {
+            let __s09_line_i_6: u64 = __s09_line_words_6 * 8;
+            if __s09_line_i_6 < __s09_line_start_6 { __s09_line_i_6 = __s09_line_start_6; };
+            while __s09_line_i_6 < __s09_line_src_6.len && __s09_line_idx_6 < 0 {
+                if __s09_line_view_6[__s09_line_i_6] == 10 {
+                    __s09_line_idx_6 = __s09_line_i_6 as i64;
+                } else if __s09_line_mok_6 == 1 && __s09_line_hit_6 == 0 && __s09_line_view_6[__s09_line_i_6] as u64 == __s09_line_nfirst_6 && __s09_line_i_6 <= __s09_line_mhlast_6 {
+                    let __s09_line_hj_6: u64 = 1;
+                    let __s09_line_hok_6: bool = true;
+                    while __s09_line_hj_6 < __s09_line_ndl_6.len {
+                        if __s09_line_view_6[__s09_line_i_6 + __s09_line_hj_6] != __s09_line_nview_6[__s09_line_hj_6] { __s09_line_hok_6 = false; __s09_line_hj_6 = __s09_line_ndl_6.len; } else { __s09_line_hj_6 = __s09_line_hj_6 + 1; };
+                    }
+                    if __s09_line_hok_6 { __s09_line_hit_6 = 1; };
+                };
+                __s09_line_i_6 = __s09_line_i_6 + 1;
+            }
         };
+        let __s09_line_pstart_6: u64 = __s09_line_start_6;
+        let __s09_line_pend_6: u64 = __s09_line_src_6.len;
+        if __s09_line_idx_6 >= 0 {
+            __s09_line_pend_6 = __s09_line_idx_6 as u64;
+            __s09_line_start_6 = __s09_line_idx_6 as u64 + __s09_line_sep_6.len;
+        } else {
+            __s09_line_start_6 = __s09_line_src_6.len;
+        };
+        let line: Str = Str { ptr: __s09_line_src_6.ptr + __s09_line_pstart_6, len: __s09_line_pend_6 - __s09_line_pstart_6 };
         lineno = (lineno + 1);
         if (__s09_line_hit_6 == 1) {
             hits = (hits + 1);
@@ -1260,9 +1256,9 @@ fn classify_arg(arg: Str, state: &i64) -> Str {
                     }
                 };
             };
-            let part: Str = str_slice(__s09_part_src_7, __s09_part_start_7, __s09_part_src_7.len);
+            let part: Str = Str { ptr: __s09_part_src_7.ptr + __s09_part_start_7, len: __s09_part_src_7.len - __s09_part_start_7 };
             if __s09_part_idx_7 >= 0 {
-                part = str_slice(__s09_part_src_7, __s09_part_start_7, __s09_part_idx_7 as u64);
+                part = Str { ptr: __s09_part_src_7.ptr + __s09_part_start_7, len: __s09_part_idx_7 as u64 - __s09_part_start_7 };
                 __s09_part_start_7 = __s09_part_idx_7 as u64 + __s09_part_sep_7.len;
             } else {
                 __s09_part_done_7 = 1;

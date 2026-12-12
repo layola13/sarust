@@ -234,10 +234,10 @@ const FS_READ_HELPER: &str = r#"fn rsa_fs_read_to_string(path: Str) -> Result<St
 /// Hand-lowered `std::fs::read_dir(path)` helper (muse 49323):
 /// wrap `sla_fs_read_dir_entries` (max 1,000,000 entries) eagerly
 /// collected into `Vec<RsaDirEntry>` in readdir order (probed
-/// 25027: kind 1=file, 2=dir, 3=symlink; nonexistent dir Err(3);
-/// note the read_dir wrap is NOT host-authority gated in the
-/// current sa_std -- it returned entries with no policy context,
-/// unlike read_to_string Err(10); recorded, not fixed here).
+/// 25027: kind 1=file, 2=dir, 3=symlink; nonexistent dir Err(3)).
+/// Host-authority gated since muse 49416 (sci read-dir-gate-49416):
+/// no policy context -> Err(10) PERMISSION_DENIED, same as
+/// read_to_string; before that fix it listed with no policy.
 /// `path` is the joined `dir/name` (no double slash when `dir`
 /// already ends in `/`), `name` is the bare entry name. Native
 /// deviation: eager Vec instead of a lazy ReadDir iterator, and
@@ -352,6 +352,34 @@ const TRIM_HELPER: &str = r#"fn rsa_str_trim_guarded(sv: Str) -> Str {
         return Str { ptr: sv.ptr, len: 0 };
     };
     return str_slice(sv, lo, hi);
+}
+"#;
+
+/// ASCII case-fold helper (muse 49416, sagrep -i): `.to_ascii_lowercase()`
+/// lowers to a call to this helper, emitted once per file when used
+/// (same pattern as `TRIM_HELPER`). Native Rust form, ASCII-only
+/// semantics exactly as the std method: bytes A-Z fold to a-z, every
+/// other byte (including UTF-8 continuation/lead bytes >= 128) is
+/// copied unchanged, so non-ASCII text is preserved byte for byte --
+/// unlike `.to_lowercase()` (full Unicode), which stays unimplemented
+/// and loudly rejected. Byte-wise via `str_byte_at` + Vec<u8> push +
+/// `str_from_bytes_v` (the fs-read accumulation shape), never the
+/// per-rune str_from_rune+str_concat shape measured at ~330us/char
+/// in muse 49323. Needs the str import (`str_byte_at` /
+/// `str_from_bytes_v`) plus the Vec import.
+const ASCII_LOWER_HELPER: &str = r#"fn rsa_str_ascii_lower(s: Str) -> Str {
+    let bytes: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b = str_byte_at(s, i);
+        if b >= 65 && b <= 90 {
+            bytes.push((b + 32) as u8);
+        } else {
+            bytes.push(b as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_bytes_v(bytes);
 }
 "#;
 
@@ -908,6 +936,12 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
         // D-IMPL-3 N04a (muse 42420): `.trim()` lowers to the
         // guarded helper `rsa_str_trim_guarded` (see TRIM_HELPER).
         out.push_str(TRIM_HELPER);
+        out.push('\n');
+    }
+    if cx.uses_ascii_lower {
+        // muse 49416: `.to_ascii_lowercase()` lowers to the fold
+        // helper `rsa_str_ascii_lower` (see ASCII_LOWER_HELPER).
+        out.push_str(ASCII_LOWER_HELPER);
         out.push('\n');
     }
     if cx.uses_split {
@@ -2269,6 +2303,10 @@ pub(crate) struct Cx {
     /// guarded helper `rsa_str_trim_guarded` must be emitted (see
     /// `TRIM_HELPER`).
     uses_trim: bool,
+    /// Set when `.to_ascii_lowercase()` is used (muse 49416): the
+    /// fold helper `rsa_str_ascii_lower` must be emitted (see
+    /// `ASCII_LOWER_HELPER`).
+    uses_ascii_lower: bool,
     /// Set when a `.split()` with a single-rune separator is used
     /// (D-IMPL-4, muse 42833): the desugar helper
     /// `rsa_str_split_collect` must be emitted (see `SPLIT_HELPER`).
@@ -2396,6 +2434,7 @@ impl Cx {
             uses_str_view: false,
             uses_str_wrap: false,
             uses_trim: false,
+            uses_ascii_lower: false,
             uses_split: false,
             uses_split_multi: false,
             uses_split_empty: false,
@@ -4088,6 +4127,17 @@ impl Cx {
                     self.uses_str_wrap = true;
                     self.uses_trim = true;
                 }
+                // muse 49416: `.to_ascii_lowercase()` lowers to the
+                // fold helper `rsa_str_ascii_lower`, which needs the
+                // str import (str_byte_at / str_from_bytes_v), the
+                // string.sa macros (receiver view) and the Vec
+                // import (byte accumulation).
+                if name == "to_ascii_lowercase" {
+                    self.uses_str = true;
+                    self.uses_str_view = true;
+                    self.uses_vec = true;
+                    self.uses_ascii_lower = true;
+                }
                 if name == "pop" {
                     self.uses_option = true;
                 }
@@ -4720,6 +4770,18 @@ fn expr_str_kind(
         // receiver is provably a string; otherwise the lowering
         // rejects the call itself and no kind is recorded.
         Expr::MethodCall { recv, name, .. } if name == "trim" => {
+            if expr_str_kind(recv, local_strs, cur, cx).is_some() {
+                Some(StrKind::Str)
+            } else {
+                None
+            }
+        }
+        // muse 49416: `.to_ascii_lowercase()` on a proven string
+        // lowers to the fold helper, which yields a Str (native
+        // return is String; the Str view is what call sites take,
+        // like `.trim()`). Only when the receiver is provably a
+        // string; otherwise the lowering rejects the call itself.
+        Expr::MethodCall { recv, name, .. } if name == "to_ascii_lowercase" => {
             if expr_str_kind(recv, local_strs, cur, cx).is_some() {
                 Some(StrKind::Str)
             } else {
@@ -12204,6 +12266,19 @@ fn infer_expr_ty(
                 }
             }
             "len" => Some("usize".to_string()),
+            // muse 49416: `.to_ascii_lowercase()` on a String/&str
+            // receiver is a String (native signature).
+            "to_ascii_lowercase" => {
+                let rt = infer_expr_ty(recv, tys, cur, cx);
+                if rt.as_deref().is_some_and(|t| {
+                    let n = norm_ty(t);
+                    n == "String" || n == "&str" || n == "str"
+                }) {
+                    Some("String".to_string())
+                } else {
+                    None
+                }
+            }
             _ => None,
         },
         Expr::BuiltinPrint { name, .. } if name == "format" => {
@@ -14707,6 +14782,32 @@ fn lower_expr(
                     cx,
                 )?;
                 return Ok(format!("rsa_str_trim_guarded({view})"));
+            }
+            // muse 49416: `.to_ascii_lowercase()` lowers to the
+            // fold helper `rsa_str_ascii_lower` (ASCII-only, native
+            // std semantics; `.to_lowercase()` Unicode folding is
+            // not in the subset and stays a loud rejection). The
+            // receiver must be a proven string, same rule as
+            // `.trim()`.
+            if name == "to_ascii_lowercase" {
+                if !args.is_empty() {
+                    return Err(RsaError::lower(format!(
+                        "in fn '{fname}': `.to_ascii_lowercase()` takes no arguments"
+                    )));
+                }
+                let recv_kind = match expr_str_kind(recv, local_strs, cur, cx) {
+                    Some(k) => k,
+                    None => {
+                        return Err(RsaError::lower(format!(
+                            "in fn '{fname}': `.to_ascii_lowercase()` receiver has no proven string type (bind it from a string literal, `format!`, or an annotated `String` first)"
+                        )));
+                    }
+                };
+                let view = str_view_expr(
+                    recv, recv_kind, ".to_ascii_lowercase()", in_main, fname, ret_ty, cur,
+                    locals, local_strs, cx,
+                )?;
+                return Ok(format!("rsa_str_ascii_lower({view})"));
             }
             // D-IMPL-3 (muse 42420): `.contains()` lowers to the
             // wrap-string extern `sla_string_index_of` (probed:
@@ -18800,6 +18901,52 @@ mod tests {
         .unwrap();
         let e = emit_sla(&f).unwrap_err();
         assert!(e.to_string().contains("no proven view"), "{e}");
+    }
+
+    // --- muse 49416: `.to_ascii_lowercase()` (sagrep -i) ---
+
+    #[test]
+    fn emits_ascii_lower_raw_receiver_via_helper() {
+        let sla = emit(
+            "fn main() -> i32 { let s = format!(\"HeLLo\"); let t = s.to_ascii_lowercase(); println!(\"{}\", t); return 0; }",
+        );
+        assert!(
+            sla.contains("rsa_str_ascii_lower(Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) })"),
+            "{sla}"
+        );
+        assert!(sla.contains("fn rsa_str_ascii_lower(s: Str) -> Str"), "{sla}");
+        assert!(sla.contains("if b >= 65 && b <= 90"), "{sla}");
+        assert!(sla.contains("@import \"sla_std/str.sla\""), "{sla}");
+        assert!(sla.contains("@import \"sa_std/vec.sa\""), "{sla}");
+    }
+
+    #[test]
+    fn emits_ascii_lower_str_param_receiver_direct() {
+        let sla = emit(
+            "fn fold(line: &str) -> bool { let f = line.to_ascii_lowercase(); return f.contains(\"ell\"); } fn main() -> i32 { return 0; }",
+        );
+        assert!(sla.contains("rsa_str_ascii_lower(line)"), "{sla}");
+    }
+
+    #[test]
+    fn rejects_ascii_lower_int_receiver() {
+        let f = parse_source(
+            "fn main() -> i32 { let n = 42; let t = n.to_ascii_lowercase(); println!(\"{}\", t); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("no proven string type"), "{e}");
+    }
+
+    #[test]
+    fn rejects_unicode_lowercase() {
+        // `.to_lowercase()` (full Unicode) is not in the subset;
+        // only the ASCII form is. It must stay a loud rejection.
+        let f = parse_source(
+            "fn main() -> i32 { let s = format!(\"Hi\"); let t = s.to_lowercase(); println!(\"{}\", t); return 0; }",
+        )
+        .unwrap();
+        assert!(emit_sla(&f).is_err());
     }
 
     // --- D-IMPL-3 (muse 42420): `String::new()` (N06a) ---

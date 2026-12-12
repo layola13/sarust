@@ -18,8 +18,10 @@
 // host policy context allows the read; read_dir listing itself is
 // host-authority gated since muse 49416, like read_to_string).
 //
-// -i (muse 49416): ASCII case folding via to_ascii_lowercase on
-// both the pattern (once, in main) and each line. Non-ASCII bytes
+// -i (muse 49416, single pass muse 49831): ASCII case folding
+// via to_ascii_lowercase on the pattern (once, in main) and the
+// whole text; matching lines print the original line sliced by
+// byte offset. Non-ASCII bytes
 // are copied unchanged, so e.g. accented capitals do not fold --
 // GNU grep -i folds them in a UTF-8 locale (recorded difference);
 // in the C locale GNU folds ASCII only, matching this. Binary
@@ -145,23 +147,17 @@ fn line_matches(line: &str, pattern: &str, ignore_case: bool) -> bool {
     return line.contains(pattern);
 }
 
-fn pop_hit(v: &mut Vec<i64>) -> i64 {
-    match v.pop() {
-        Some(x) => {
-            return x;
-        },
-        None => {
-            return -1 as i64;
-        },
-    }
-}
-
-// -i scan (muse 49416): fold the whole text once (pattern arrives
-// already folded from main), collect matching line numbers from
-// the folded text, then print the ORIGINAL lines in a second pass.
-// Folding line by line instead allocates per line and measured
-// super-linear in the runtime allocator (1MB 2.7s, 10MB >120s);
-// one whole-text fold is the fs-read accumulation shape.
+// -i scan (muse 49416, single pass muse 49831): fold the whole
+// text once (pattern arrives already folded from main), then walk
+// the folded lines once, tracking the byte offset; a matching
+// line prints the ORIGINAL line sliced out of the text at that
+// offset (`&text[offset..offset + fline.len()]`, the slice
+// surface landed in 49831). Folding line by line instead
+// allocates per line and measured super-linear in the runtime
+// allocator (1MB 2.7s, 10MB >120s); one whole-text fold is the
+// fs-read accumulation shape. The old shape collected hit line
+// numbers, reversed them through a second Vec, and re-split the
+// original text in a second pass.
 fn scan_folded(
     text: String,
     pattern: &str,
@@ -173,59 +169,43 @@ fn scan_folded(
 ) -> i64 {
     let binary: bool = text.contains("\0");
     let folded = text.to_ascii_lowercase();
-    let mut hit_lines: Vec<i64> = Vec::new();
+    let mut hits: i64 = 0;
     let mut lineno: i64 = 0;
+    let mut offset: usize = 0;
+    let mut out = std::io::BufWriter::new(std::io::stdout());
     for fline in folded.split("\n") {
         lineno = lineno + 1;
         if fline.contains(pattern) {
-            hit_lines.push(lineno);
+            hits = hits + 1;
+            if !count_only && !list_only && !binary {
+                let oline = &text[offset..offset + fline.len()];
+                if show_prefix && show_numbers {
+                    writeln!(out, "{}:{}:{}", name, lineno, oline);
+                } else if show_prefix {
+                    writeln!(out, "{}:{}", name, oline);
+                } else if show_numbers {
+                    writeln!(out, "{}:{}", lineno, oline);
+                } else {
+                    writeln!(out, "{}", oline);
+                }
+            }
         }
+        offset = offset + fline.len() + 1;
     }
-    let hits: i64 = hit_lines.len() as i64;
+    out.flush();
     if list_only {
         if hits > 0 {
             println!("{}", name);
         }
-        return hits;
-    }
-    if count_only {
+    } else if count_only {
         if show_prefix {
             println!("{}:{}", name, hits);
         } else {
             println!("{}", hits);
         }
-        return hits;
+    } else if binary && hits > 0 {
+        println!("Binary file {} matches", name);
     }
-    if binary {
-        if hits > 0 {
-            println!("Binary file {} matches", name);
-        }
-        return hits;
-    }
-    let mut rev: Vec<i64> = Vec::new();
-    while hit_lines.len() > 0 {
-        let x = pop_hit(&mut hit_lines);
-        rev.push(x);
-    }
-    let mut next_hit: i64 = pop_hit(&mut rev);
-    let mut ln2: i64 = 0;
-    let mut out = std::io::BufWriter::new(std::io::stdout());
-    for oline in text.split("\n") {
-        ln2 = ln2 + 1;
-        if ln2 == next_hit {
-            if show_prefix && show_numbers {
-                writeln!(out, "{}:{}:{}", name, ln2, oline);
-            } else if show_prefix {
-                writeln!(out, "{}:{}", name, oline);
-            } else if show_numbers {
-                writeln!(out, "{}:{}", ln2, oline);
-            } else {
-                writeln!(out, "{}", oline);
-            }
-            next_hit = pop_hit(&mut rev);
-        }
-    }
-    out.flush();
     return hits;
 }
 

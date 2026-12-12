@@ -140,3 +140,12 @@ refreshed: 2026-12-12 15:50:45 CST on 25027, source dir /media/vdb/ruili/sagrep-
 - driver branch on sarust remote: rust2asm-scan-49710 425b314174a7aaa6809f0bea58d02e4a3cf12989 (ls-remote verified); lib 544/544
 - current readings per RESULT-49710.md: match15 15/15 + recursive 9/9 + -i 13/15 (2 registered DIFF) + prefix 14/14 + --files 8/8; 100MB plain output 2.639s (rg 0.215s, 12.3x), -i output 3.428s (rg 0.366s, 9.4x), plain -n 3.025s (rg 0.317s, 9.5x), same-round min of 5 under load 7.3-8.5; still slower than rg
 - excluded as before: corpora, binaries, *.o, caches
+
+## refresh8 (muse 49831)
+refreshed: 2026-12-12 16:33:27 CST on 25027, source dir /media/vdb/ruili/sagrep-rsa
+- sagrep.rsa replaced (scan_folded single-pass rewrite): 863 lines, md5 aabbd1d5477905205c2bbf422811e4d0
+- sagrep.sla replaced with emitted SLA from rust2asm-stdin-i-49831 130554622230b52bf1720b925b965d02f0db3b15 (stdin bulk direct-read, string slice surface &s[lo..hi], usize->u64): 1196 lines, md5 e827ffbba8bb1f59c246d42336a95862
+- RESULT-49831.md added: 127 lines, md5 fe28db32f19dcbe76f602962819ec7f3 (stdin bulk + -i single-pass record)
+- driver branch on sarust remote: rust2asm-stdin-i-49831 130554622230b52bf1720b925b965d02f0db3b15 (ls-remote verified); lib 546/546
+- current readings per RESULT-49831.md: match15 15/15 + recursive 9/9 + -i 13/15 (2 registered DIFF) + prefix 14/14 + --files 8/8 + stdin专项 18/18 vs base; 100MB plain output 2.638s (rg 0.215s, 12.3x), -i output 3.245s (rg 0.366s, 8.9x), stdin -i output 3.435s (rg 0.316s, 10.9x), stdin plain -c 1.624s (rg 0.166s, 9.8x), same-round min of 5 under load 9.8-11.7; still slower than rg
+- excluded as before: corpora, binaries, *.o, caches

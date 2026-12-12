@@ -3,7 +3,13 @@
 //! Scope: `fn` items, `let` / `return` / expression statements, scalar
 //! expressions, plain calls, `if`/`else` and `while` as statements, the
 //! builtin `println!` / `format!` forms, `std::env::args().count()` and
-//! `std::process::exit()` as hand-lowered builtins; M2 first slice:
+//! `std::process::exit()` as hand-lowered builtins; IO surface
+//! (muse 49029): `std::env::args().collect()`,
+//! `std::fs::read_to_string(path)` and
+//! `std::io::read_to_string(std::io::stdin())` hand-lowered to the
+//! `rsa_args_collect` / `rsa_fs_read_to_string` /
+//! `rsa_stdin_read_to_string` helpers (error type `i32`, the
+//! SA_STD_ERR code); M2 first slice:
 //! struct named fields + literals, enum unit/tuple variants, `Option` /
 //! `Result` (builtin, from `sa_std/core/option.sa` / `result.sa`) and
 //! `match` with enum-pattern arms. M2 second step: `?` (expanded to a
@@ -56,6 +62,203 @@ use std::path::PathBuf;
 /// Hand-lowered `std::env::args().count()` helper (see module docs).
 const ARGS_COUNT_HELPER: &str = r#"fn rsa_args_count() -> u64 {
     return sla_env_argc();
+}
+"#;
+
+/// Hand-lowered `std::env::args().collect()` helper (muse 49029):
+/// parses the `sla_env_args_json()` JSON array (full escape handling:
+/// `\n`/`\t`/`\r`/`\b`/`\f`/`\uXXXX` incl. surrogate pairs, any
+/// other escaped rune verbatim) into a `Vec<Str>` of owned copies
+/// (`str_concat` fresh buffer per arg, so parts never alias a
+/// rewritten accumulator — same shape as `SPLIT_HELPER`). Probed on
+/// 25027 (probe49029 p8_argv: spaces/quotes/backslash/newline/tab/
+/// control/UTF-8/JSON-looking args all round-trip). Registered
+/// runtime gap: `sla_env_args_json()` itself drops empty-string
+/// arguments (probed: `prog hello "" "x y"` -> JSON has no `""`
+/// entry), so an empty argv entry is lost before this helper runs.
+const ARGS_COLLECT_HELPER: &str = r#"fn rsa_args_collect() -> Vec<Str> {
+    let buf = sla_env_args_json();
+    let n = sla_env_buffer_len(buf);
+    let owner = EnvBuffer { raw: buf };
+    let view = sla_env_buffer_data(&owner);
+    let bytes: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < n {
+        bytes.push(view[i]);
+        i = i + 1;
+    }
+    let json = str_from_bytes_v(bytes);
+    let args: Vec<Str> = Vec::new();
+    let j: u64 = 0;
+    let jn = str_len(json);
+    while j < jn {
+        let st = str_rune_step(json, j);
+        if st.r == 34 {
+            let __e0 = format("");
+            let cur: Str = Str { ptr: STR_PTR(__e0) as u64, len: STR_LEN(__e0) };
+            j = j + st.w;
+            let done: u64 = 0;
+            while done == 0 {
+                if j >= jn {
+                    done = 1;
+                } else {
+                    let st2 = str_rune_step(json, j);
+                    if st2.r == 92 {
+                        j = j + st2.w;
+                        let st3 = str_rune_step(json, j);
+                        if st3.r == 110 {
+                            cur = str_concat(cur, str_from_rune(10));
+                            j = j + st3.w;
+                        } else if st3.r == 116 {
+                            cur = str_concat(cur, str_from_rune(9));
+                            j = j + st3.w;
+                        } else if st3.r == 114 {
+                            cur = str_concat(cur, str_from_rune(13));
+                            j = j + st3.w;
+                        } else if st3.r == 98 {
+                            cur = str_concat(cur, str_from_rune(8));
+                            j = j + st3.w;
+                        } else if st3.r == 102 {
+                            cur = str_concat(cur, str_from_rune(12));
+                            j = j + st3.w;
+                        } else if st3.r == 117 {
+                            j = j + st3.w;
+                            let cp: i32 = 0;
+                            let k: u64 = 0;
+                            while k < 4 {
+                                let sth = str_rune_step(json, j);
+                                let d: i32 = 0;
+                                if sth.r >= 48 && sth.r <= 57 {
+                                    d = sth.r - 48;
+                                } else if sth.r >= 97 && sth.r <= 102 {
+                                    d = sth.r - 87;
+                                } else if sth.r >= 65 && sth.r <= 70 {
+                                    d = sth.r - 55;
+                                };
+                                cp = cp * 16 + d;
+                                j = j + sth.w;
+                                k = k + 1;
+                            }
+                            if cp >= 55296 && cp <= 56319 {
+                                if j + 1 < jn {
+                                    let s1 = str_rune_step(json, j);
+                                    if s1.r == 92 {
+                                        let s2 = str_rune_step(json, j + 1);
+                                        if s2.r == 117 {
+                                            j = j + 2;
+                                            let lo: i32 = 0;
+                                            let k2: u64 = 0;
+                                            while k2 < 4 {
+                                                let sth2 = str_rune_step(json, j);
+                                                let d2: i32 = 0;
+                                                if sth2.r >= 48 && sth2.r <= 57 {
+                                                    d2 = sth2.r - 48;
+                                                } else if sth2.r >= 97 && sth2.r <= 102 {
+                                                    d2 = sth2.r - 87;
+                                                } else if sth2.r >= 65 && sth2.r <= 70 {
+                                                    d2 = sth2.r - 55;
+                                                };
+                                                lo = lo * 16 + d2;
+                                                j = j + sth2.w;
+                                                k2 = k2 + 1;
+                                            }
+                                            if lo >= 56320 && lo <= 57343 {
+                                                cp = 65536 + (cp - 55296) * 1024 + (lo - 56320);
+                                            };
+                                        };
+                                    };
+                                };
+                            };
+                            cur = str_concat(cur, str_from_rune(cp));
+                        } else {
+                            cur = str_concat(cur, str_from_rune(st3.r));
+                            j = j + st3.w;
+                        };
+                    } else if st2.r == 34 {
+                        j = j + st2.w;
+                        done = 1;
+                    } else {
+                        cur = str_concat(cur, str_from_rune(st2.r));
+                        j = j + st2.w;
+                    };
+                };
+            }
+            args.push(cur);
+        } else {
+            j = j + st.w;
+        };
+    }
+    return args;
+}
+"#;
+
+/// Hand-lowered `std::fs::read_to_string(path)` helper (muse 49029):
+/// the wrap `sla_fs_read_to_string` (host-authority gated: no policy
+/// context -> Err(10) PERMISSION_DENIED, probed) with a 1e9-byte cap
+/// (over-cap -> Err(TRUNCATED)); the buffer is copied into an owned
+/// Str via the `&[u8]` view + `Vec<u8>` + `str_from_bytes_v` route
+/// (never the deref route — see module docs). Error type is the
+/// SA_STD_ERR `i32` code. Probed on 25027 (probe49029 p2_fs/p6_fserr/
+/// p7_fscap + helpers_probe: text.txt 48 bytes read back verbatim
+/// under SA_POLICY_ALLOW_ALL=1, err=10 without a policy).
+const FS_READ_HELPER: &str = r#"fn rsa_fs_read_to_string(path: Str) -> Result<Str, i32> {
+    let r = sla_fs_read_to_string(path.ptr as ptr, path.len, 1000000000);
+    match r {
+        Ok(b) => {
+            let owner = FsReadBuffer { raw: b.raw };
+            let view = sla_fs_read_buffer_data(&owner);
+            let n = sla_fs_read_buffer_len(b.raw);
+            let bytes: Vec<u8> = Vec::new();
+            let i: u64 = 0;
+            while i < n {
+                bytes.push(view[i]);
+                i = i + 1;
+            }
+            return Ok(str_from_bytes_v(bytes));
+        },
+        Err(e) => {
+            return Err(e);
+        },
+    };
+}
+"#;
+
+/// Hand-lowered `std::io::read_to_string(std::io::stdin())` helper
+/// (muse 49029): chunked `sla_io_read` on the stdin handle until EOF
+/// (rd == 0) or error, accumulated into an owned Str. Error type is
+/// the SA_STD_ERR `i32` code. Probed on 25027 (probe49029 p9_stdin/
+/// p10_combo + helpers_probe: two lines read back verbatim, empty
+/// stdin -> Ok with len 0). NOTE: a match-in-if desugar of this call
+/// (assign-through shape) hits an SLA CodegenError (probed
+/// helpers_probe first form), which is why the surface is the
+/// value-returning `std::io::read_to_string(std::io::stdin())` form,
+/// not `stdin().read_to_string(&mut s)`.
+const STDIN_READ_HELPER: &str = r#"fn rsa_stdin_read_to_string() -> Result<Str, i32> {
+    let h = sla_io_stdin();
+    let all: Vec<u8> = Vec::new();
+    let buf = [0u8; 4096];
+    let err: i32 = 0;
+    let done: u64 = 0;
+    while done == 0 {
+        let rd: u64 = 0;
+        let rc = sla_io_read(h, &buf[0], 4096, &rd);
+        if rc != 0 {
+            err = rc;
+            done = 1;
+        } else if rd == 0 {
+            done = 1;
+        } else {
+            let i: u64 = 0;
+            while i < rd {
+                all.push(buf[i]);
+                i = i + 1;
+            }
+        };
+    }
+    if err != 0 {
+        return Err(err);
+    };
+    return Ok(str_from_bytes_v(all));
 }
 "#;
 
@@ -563,6 +766,12 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     if cx.uses_args {
         out.push_str("@import \"sla_std/wrap/env.sla\"\n");
     }
+    if cx.uses_fs_read {
+        out.push_str("@import \"sla_std/wrap/fs.sla\"\n");
+    }
+    if cx.uses_stdin_read {
+        out.push_str("@import \"sla_std/wrap/io.sla\"\n");
+    }
     if cx.uses_str_wrap {
         // D-IMPL-3 N03 (muse 42420): `.contains()` lowers to the
         // wrap-string extern `sla_string_index_of` (>= 0).
@@ -585,7 +794,7 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     }
     if cx.uses_print || cx.uses_args || cx.uses_format || cx.uses_option || cx.uses_result
         || cx.uses_vec || cx.uses_str || cx.uses_str_view || cx.uses_str_wrap
-        || cx.uses_arith_div || cx.uses_arith_rem
+        || cx.uses_arith_div || cx.uses_arith_rem || cx.uses_fs_read || cx.uses_stdin_read
         || !cx.index_elem_tys.is_empty()
         || !pkg_imports.is_empty()
     {
@@ -593,6 +802,18 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     }
     if cx.uses_args {
         out.push_str(ARGS_COUNT_HELPER);
+        out.push('\n');
+    }
+    if cx.uses_args_collect {
+        out.push_str(ARGS_COLLECT_HELPER);
+        out.push('\n');
+    }
+    if cx.uses_fs_read {
+        out.push_str(FS_READ_HELPER);
+        out.push('\n');
+    }
+    if cx.uses_stdin_read {
+        out.push_str(STDIN_READ_HELPER);
         out.push('\n');
     }
     if cx.uses_trim {
@@ -1928,6 +2149,17 @@ pub(crate) struct Cx {
     uses_print: bool,
     uses_format: bool,
     uses_args: bool,
+    /// Set when `std::env::args().collect()` is used (muse 49029):
+    /// the `rsa_args_collect` helper must be emitted (see
+    /// `ARGS_COLLECT_HELPER`); also sets `uses_args` (env import).
+    uses_args_collect: bool,
+    /// Set when `std::fs::read_to_string(..)` is used (muse 49029):
+    /// the `rsa_fs_read_to_string` helper + wrap/fs import.
+    uses_fs_read: bool,
+    /// Set when `std::io::read_to_string(std::io::stdin())` is used
+    /// (muse 49029): the `rsa_stdin_read_to_string` helper +
+    /// wrap/io import.
+    uses_stdin_read: bool,
     uses_option: bool,
     uses_result: bool,
     uses_vec: bool,
@@ -2062,6 +2294,9 @@ impl Cx {
             uses_print: false,
             uses_format: false,
             uses_args: false,
+            uses_args_collect: false,
+            uses_fs_read: false,
+            uses_stdin_read: false,
             uses_option: false,
             uses_result: false,
             uses_vec: false,
@@ -3637,6 +3872,27 @@ impl Cx {
                         }
                     }
                 }
+                // IO surface (muse 49029): `std::env::args().collect()`
+                // lowers to the `rsa_args_collect` helper, which needs
+                // the env import, str.sla (str_len / str_rune_step /
+                // str_from_rune / str_concat / str_from_bytes_v), the
+                // string.sa macros (empty-accumulator view), the fmt
+                // import (`format("")`) and the Vec import.
+                if name == "collect" && args.is_empty() {
+                    if let Expr::Call { func, args: cargs, .. } = recv.as_ref() {
+                        if let Expr::Path(p) = func.as_ref() {
+                            if p == "std::env::args" && cargs.is_empty() {
+                                self.uses_args = true;
+                                self.uses_args_collect = true;
+                                self.uses_str = true;
+                                self.uses_str_view = true;
+                                self.uses_format = true;
+                                self.uses_print = true;
+                                self.uses_vec = true;
+                            }
+                        }
+                    }
+                }
                 // M3 Vec whitelist (see m3-vec-probe/REPORT.md): the
                 // SLA Vec surface is push/pop/remove/len + index.
                 // `pop()` returns Option<T>, so its match arms need
@@ -3761,6 +4017,26 @@ impl Cx {
                         "String::from" => {
                             self.uses_format = true;
                             self.uses_str = true;
+                        }
+                        // IO surface (muse 49029): the fs/stdin
+                        // read helpers need str.sla
+                        // (str_from_bytes_v), the string.sa macros
+                        // (path view) and the Vec import (byte
+                        // accumulation); the Result type needs the
+                        // result import.
+                        "std::fs::read_to_string" => {
+                            self.uses_fs_read = true;
+                            self.uses_str = true;
+                            self.uses_str_view = true;
+                            self.uses_vec = true;
+                            self.uses_result = true;
+                        }
+                        "std::io::read_to_string" => {
+                            self.uses_stdin_read = true;
+                            self.uses_str = true;
+                            self.uses_str_view = true;
+                            self.uses_vec = true;
+                            self.uses_result = true;
                         }
                         _ => {}
                     }
@@ -13883,7 +14159,10 @@ fn lower_expr(
                 "in fn '{fname}': use std::process::exit(...) as a statement in main"
             ))),
             Expr::Path(p) if p == "std::env::args" => Err(RsaError::lower(format!(
-                "in fn '{fname}': std::env::args() has no value form in v1; use .count()"
+                "in fn '{fname}': std::env::args() has no value form in v1; use .count() or .collect()"
+            ))),
+            Expr::Path(p) if p == "std::io::stdin" => Err(RsaError::lower(format!(
+                "in fn '{fname}': std::io::stdin() has no value form in v1; use std::io::read_to_string(std::io::stdin())"
             ))),
             Expr::Path(p) if p == "None" => {
                 if args.is_empty() {
@@ -13907,6 +14186,57 @@ fn lower_expr(
                 ))
             }
             Expr::Path(p) if p.contains("::") => {
+                // IO surface (muse 49029): `std::fs::read_to_string(path)`
+                // lowers to the `rsa_fs_read_to_string` helper
+                // (Result<String, i32>; the path takes the Str view —
+                // literal, &str, &String or a String local, the
+                // AsRef<Path> spellings). Any other `std::fs::` /
+                // `std::io::` path is a loud rejection naming the
+                // supported forms, not an unresolved-name error.
+                if p == "std::fs::read_to_string" {
+                    if args.len() != 1 {
+                        return Err(RsaError::lower(format!(
+                            "in fn '{fname}': `std::fs::read_to_string()` takes exactly one argument"
+                        )));
+                    }
+                    let arg = &args[0];
+                    let kind = match expr_str_kind(arg, local_strs, cur, cx) {
+                        Some(k) => k,
+                        None => {
+                            return Err(RsaError::lower(format!(
+                                "in fn '{fname}': `std::fs::read_to_string()` path has no proven string type (pass a string literal, a `&str` value, `&s`, or a String local)"
+                            )));
+                        }
+                    };
+                    let view = str_view_expr(
+                        arg, kind, "`std::fs::read_to_string()`", in_main, fname, ret_ty, cur,
+                        locals, local_strs, cx,
+                    )?;
+                    return Ok(format!("rsa_fs_read_to_string({view})"));
+                }
+                // IO surface (muse 49029):
+                // `std::io::read_to_string(std::io::stdin())` lowers
+                // to the `rsa_stdin_read_to_string` helper
+                // (Result<String, i32>). Only the stdin() argument
+                // form is in the slice; any other argument (a File,
+                // a lock, ...) is a loud rejection.
+                if p == "std::io::read_to_string" {
+                    let is_stdin = args.len() == 1
+                        && matches!(&args[0], Expr::Call { func, args: iargs, .. }
+                            if iargs.is_empty()
+                                && matches!(func.as_ref(), Expr::Path(ip) if ip == "std::io::stdin"));
+                    if !is_stdin {
+                        return Err(RsaError::lower(format!(
+                            "in fn '{fname}': `std::io::read_to_string()` in v1 takes exactly `std::io::stdin()` as its argument"
+                        )));
+                    }
+                    return Ok("rsa_stdin_read_to_string()".to_string());
+                }
+                if p.starts_with("std::fs::") || p.starts_with("std::io::") {
+                    return Err(RsaError::lower(format!(
+                        "in fn '{fname}': `{p}()` has no lowering in v1 (IO surface, muse 49029: std::env::args().collect(), std::fs::read_to_string(path), std::io::read_to_string(std::io::stdin()))"
+                    )));
+                }
                 // M3 Vec whitelist (m3-vec-probe/REPORT.md): only
                 // Vec::new has an SLA surface. Any other Vec::
                 // associated function names the whitelist instead
@@ -14398,6 +14728,16 @@ fn lower_expr(
                     return Err(RsaError::lower(format!(
                         "in fn '{fname}': `.collect()` takes no arguments"
                     )));
+                }
+                // IO surface (muse 49029):
+                // `std::env::args().collect()` lowers to the
+                // `rsa_args_collect` helper (Vec<String>).
+                if let Expr::Call { func, args: cargs, .. } = recv.as_ref() {
+                    if let Expr::Path(p) = func.as_ref() {
+                        if p == "std::env::args" && cargs.is_empty() {
+                            return Ok("rsa_args_collect()".to_string());
+                        }
+                    }
                 }
                 if let Expr::MethodCall {
                     recv: srecv,
@@ -15701,6 +16041,58 @@ mod tests {
         assert!(!sla.contains("sla_env_args_json()"), "{sla}");
         assert!(!sla.contains("quotes / 2"), "{sla}");
         assert!(!sla.contains("== 34"), "{sla}");
+    }
+
+    #[test]
+    fn emits_args_collect_with_helper() {
+        // IO surface (muse 49029): args().collect() -> Vec<String>
+        // via the JSON-parsing helper.
+        let sla = emit(
+            "fn main() -> i32 { let args: Vec<String> = std::env::args().collect(); println!(\"argc={}\", args.len()); return 0; }",
+        );
+        assert!(sla.contains("@import \"sla_std/wrap/env.sla\""), "{sla}");
+        assert!(sla.contains("fn rsa_args_collect() -> Vec<Str>"), "{sla}");
+        assert!(sla.contains("let args: Vec<Str> = rsa_args_collect();"), "{sla}");
+        assert!(sla.contains("sla_env_args_json()"), "{sla}");
+    }
+
+    #[test]
+    fn emits_fs_read_to_string_with_helper() {
+        // IO surface (muse 49029): fs::read_to_string(path) ->
+        // Result<String, i32> via the wrap helper.
+        let sla = emit(
+            "fn main() -> i32 { let r = std::fs::read_to_string(\"x.txt\"); match r { Ok(s) => { println!(\"{}\", s.len()); return 0; }, Err(e) => { println!(\"err={}\", e); return 2; }, } }",
+        );
+        assert!(sla.contains("@import \"sla_std/wrap/fs.sla\""), "{sla}");
+        assert!(sla.contains("fn rsa_fs_read_to_string(path: Str) -> Result<Str, i32>"), "{sla}");
+        assert!(sla.contains("rsa_fs_read_to_string(Str {"), "{sla}");
+    }
+
+    #[test]
+    fn emits_stdin_read_to_string_with_helper() {
+        // IO surface (muse 49029):
+        // io::read_to_string(io::stdin()) -> Result<String, i32>.
+        let sla = emit(
+            "fn main() -> i32 { let r = std::io::read_to_string(std::io::stdin()); match r { Ok(s) => { println!(\"{}\", s.len()); return 0; }, Err(e) => { println!(\"err={}\", e); return 2; }, } }",
+        );
+        assert!(sla.contains("@import \"sla_std/wrap/io.sla\""), "{sla}");
+        assert!(sla.contains("fn rsa_stdin_read_to_string() -> Result<Str, i32>"), "{sla}");
+        assert!(sla.contains("let r = rsa_stdin_read_to_string();"), "{sla}");
+    }
+
+    #[test]
+    fn rejects_other_fs_io_paths_loudly() {
+        // IO surface (muse 49029): only the three registered forms
+        // lower; other std::fs::/std::io:: paths name the surface.
+        let err = emit_err(
+            "fn main() -> i32 { let r = std::fs::read(\"x\"); return 0; }",
+        );
+        assert!(err.contains("std::fs::read()"), "{err}");
+        assert!(err.contains("IO surface, muse 49029"), "{err}");
+        let err = emit_err(
+            "fn main() -> i32 { let r = std::io::read_to_string(\"x\"); return 0; }",
+        );
+        assert!(err.contains("takes exactly `std::io::stdin()`"), "{err}");
     }
 
     #[test]

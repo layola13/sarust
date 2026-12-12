@@ -959,7 +959,8 @@ impl<'a> TyCk<'a> {
                 mutable: false,
                 inner: Box::new(Ty::Str),
             },
-            "to_string" => Ty::String,
+            "to_string" | "path" | "file_name" => Ty::String,
+            "is_dir" | "is_file" => Ty::Bool,
             "clone" => self.infer(recv),
             "push" | "push_str" | "remove" => Ty::Unit,
             "pop" => match self.elem_ty(&self.infer(recv)) {

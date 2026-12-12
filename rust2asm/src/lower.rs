@@ -9,6 +9,14 @@
 //! `std::io::read_to_string(std::io::stdin())` hand-lowered to the
 //! `rsa_args_collect` / `rsa_fs_read_to_string` /
 //! `rsa_stdin_read_to_string` helpers (error type `i32`, the
+//! SA_STD_ERR code); read_dir surface (muse 49323):
+//! `std::fs::read_dir(path)` hand-lowered to `rsa_fs_read_dir`
+//! returning `Result<Vec<DirEntry>, i32>` eagerly collected (native
+//! Rust returns `io::Result<ReadDir>`, an iterator of
+//! `io::Result<DirEntry>`; the eager Vec and the i32 error are the
+//! named deviations, entry `.path()` / `.file_name()` / `.is_dir()`
+//! / `.is_file()` flatten native `path()` / `file_name()` /
+//! `file_type().is_dir()` / `file_type().is_file()`),
 //! SA_STD_ERR code); M2 first slice:
 //! struct named fields + literals, enum unit/tuple variants, `Option` /
 //! `Result` (builtin, from `sa_std/core/option.sa` / `result.sa`) and
@@ -215,6 +223,73 @@ const FS_READ_HELPER: &str = r#"fn rsa_fs_read_to_string(path: Str) -> Result<St
                 i = i + 1;
             }
             return Ok(str_from_bytes_v(bytes));
+        },
+        Err(e) => {
+            return Err(e);
+        },
+    };
+}
+"#;
+
+/// Hand-lowered `std::fs::read_dir(path)` helper (muse 49323):
+/// wrap `sla_fs_read_dir_entries` (max 1,000,000 entries) eagerly
+/// collected into `Vec<RsaDirEntry>` in readdir order (probed
+/// 25027: kind 1=file, 2=dir, 3=symlink; nonexistent dir Err(3);
+/// note the read_dir wrap is NOT host-authority gated in the
+/// current sa_std -- it returned entries with no policy context,
+/// unlike read_to_string Err(10); recorded, not fixed here).
+/// `path` is the joined `dir/name` (no double slash when `dir`
+/// already ends in `/`), `name` is the bare entry name. Native
+/// deviation: eager Vec instead of a lazy ReadDir iterator, and
+/// entries are values, not per-entry Results.
+const READ_DIR_HELPER: &str = r#"struct RsaDirEntry {
+    path: Str,
+    name: Str,
+    kind: u32,
+}
+
+fn rsa_fs_read_dir(path: Str) -> Result<Vec<RsaDirEntry>, i32> {
+    let r = sla_fs_read_dir_entries(path.ptr as ptr, path.len, 1000000);
+    match r {
+        Ok(es) => {
+            let out: Vec<RsaDirEntry> = Vec::new();
+            let n = sla_fs_dir_entries_len(es.raw);
+            let slash: Str = Str { ptr: STR_PTR("/") as u64, len: STR_LEN("/") };
+            let last_r: i32 = 0;
+            let ri: u64 = 0;
+            while ri < path.len {
+                let st = str_rune_step(path, ri);
+                last_r = st.r;
+                ri = ri + st.w;
+            }
+            let joined: Str = Str { ptr: path.ptr, len: path.len };
+            if path.len > 0 && last_r != 47 {
+                joined = str_concat(Str { ptr: path.ptr, len: path.len }, slash);
+            };
+            let i: u64 = 0;
+            while i < n {
+                let cell = [0u64; 4];
+                let rc = sla_std_fs_dir_entries_get(es.raw, i, &cell[0]);
+                if rc == 0 {
+                    let owner = FsDirEntry { raw: cell[0] };
+                    let view = sla_fs_dir_entry_name_ptr(&owner);
+                    let nl = sla_fs_dir_entry_name_len(cell[0]);
+                    let bytes: Vec<u8> = Vec::new();
+                    let j: u64 = 0;
+                    while j < nl {
+                        bytes.push(view[j]);
+                        j = j + 1;
+                    }
+                    let name = str_from_bytes_v(bytes);
+                    let name2: Str = Str { ptr: name.ptr, len: name.len };
+                    let jcopy: Str = Str { ptr: joined.ptr, len: joined.len };
+                    let full = str_concat(jcopy, name2);
+                    let kind = sla_fs_dir_entry_kind(cell[0]);
+                    out.push(RsaDirEntry { path: full, name: name, kind: kind });
+                };
+                i = i + 1;
+            }
+            return Ok(out);
         },
         Err(e) => {
             return Err(e);
@@ -766,7 +841,7 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     if cx.uses_args || cx.uses_args_collect {
         out.push_str("@import \"sla_std/wrap/env.sla\"\n");
     }
-    if cx.uses_fs_read {
+    if cx.uses_fs_read || cx.uses_fs_read_dir {
         out.push_str("@import \"sla_std/wrap/fs.sla\"\n");
     }
     if cx.uses_stdin_read {
@@ -794,7 +869,7 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     }
     if cx.uses_print || cx.uses_args || cx.uses_args_collect || cx.uses_format || cx.uses_option || cx.uses_result
         || cx.uses_vec || cx.uses_str || cx.uses_str_view || cx.uses_str_wrap
-        || cx.uses_arith_div || cx.uses_arith_rem || cx.uses_fs_read || cx.uses_stdin_read
+        || cx.uses_arith_div || cx.uses_arith_rem || cx.uses_fs_read || cx.uses_fs_read_dir || cx.uses_stdin_read
         || !cx.index_elem_tys.is_empty()
         || !pkg_imports.is_empty()
     {
@@ -810,6 +885,10 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     }
     if cx.uses_fs_read {
         out.push_str(FS_READ_HELPER);
+        out.push('\n');
+    }
+    if cx.uses_fs_read_dir {
+        out.push_str(READ_DIR_HELPER);
         out.push('\n');
     }
     if cx.uses_stdin_read {
@@ -2156,6 +2235,9 @@ pub(crate) struct Cx {
     /// Set when `std::fs::read_to_string(..)` is used (muse 49029):
     /// the `rsa_fs_read_to_string` helper + wrap/fs import.
     uses_fs_read: bool,
+    /// Set when `std::fs::read_dir(..)` is used (muse 49323):
+    /// the `rsa_fs_read_dir` helper + wrap/fs import.
+    uses_fs_read_dir: bool,
     /// Set when `std::io::read_to_string(std::io::stdin())` is used
     /// (muse 49029): the `rsa_stdin_read_to_string` helper +
     /// wrap/io import.
@@ -2296,6 +2378,7 @@ impl Cx {
             uses_args: false,
             uses_args_collect: false,
             uses_fs_read: false,
+            uses_fs_read_dir: false,
             uses_stdin_read: false,
             uses_option: false,
             uses_result: false,
@@ -3909,6 +3992,14 @@ impl Cx {
                     self.uses_str = true;
                     self.uses_str_view = true;
                 }
+                // read_dir surface (muse 49323): entry
+                //  /  lower to a format
+                // copy, so they need the fmt/str imports.
+                if matches!(name.as_str(), "path" | "file_name") {
+                    self.uses_print = true;
+                    self.uses_format = true;
+                    self.uses_str = true;
+                }
                 // D-IMPL-3 (muse 42420): `push_str` lowers to
                 // `format!` (raw String receiver) or `str_concat`
                 // (Str receiver), so it needs the print/fmt imports
@@ -4025,6 +4116,13 @@ impl Cx {
                         // result import.
                         "std::fs::read_to_string" => {
                             self.uses_fs_read = true;
+                            self.uses_str = true;
+                            self.uses_str_view = true;
+                            self.uses_vec = true;
+                            self.uses_result = true;
+                        }
+                        "std::fs::read_dir" => {
+                            self.uses_fs_read_dir = true;
                             self.uses_str = true;
                             self.uses_str_view = true;
                             self.uses_vec = true;
@@ -4589,6 +4687,14 @@ fn expr_str_kind(
         // assignment) from it proves the local RawBuf. Only when the
         // receiver is provably an integer; otherwise the lowering
         // rejects the call itself and no kind is recorded.
+        // read_dir surface (muse 49323): entry `.path()` /
+        // `.file_name()` lower to a format copy, a raw String
+        // buffer -- so call sites take the Str view of it.
+        Expr::MethodCall { name, args, .. }
+            if matches!(name.as_str(), "path" | "file_name") && args.is_empty() =>
+        {
+            Some(StrKind::RawBuf)
+        }
         Expr::MethodCall { recv, name, .. } if name == "to_string" => {
             if expr_is_int(recv, cur, cx) {
                 Some(StrKind::RawBuf)
@@ -14213,6 +14319,32 @@ fn lower_expr(
                     )?;
                     return Ok(format!("rsa_fs_read_to_string({view})"));
                 }
+                // read_dir surface (muse 49323):
+                // `std::fs::read_dir(path)` lowers to the
+                // `rsa_fs_read_dir` helper
+                // (Result<Vec<DirEntry>, i32>, eager; see
+                // READ_DIR_HELPER for the native deviation).
+                if p == "std::fs::read_dir" {
+                    if args.len() != 1 {
+                        return Err(RsaError::lower(format!(
+                            "in fn '{fname}': `std::fs::read_dir()` takes exactly one argument"
+                        )));
+                    }
+                    let arg = &args[0];
+                    let kind = match expr_str_kind(arg, local_strs, cur, cx) {
+                        Some(k) => k,
+                        None => {
+                            return Err(RsaError::lower(format!(
+                                "in fn '{fname}': `std::fs::read_dir()` path has no proven string type (pass a string literal, a `&str` value, `&s`, or a String local)"
+                            )));
+                        }
+                    };
+                    let view = str_view_expr(
+                        arg, kind, "`std::fs::read_dir()`", in_main, fname, ret_ty, cur,
+                        locals, local_strs, cx,
+                    )?;
+                    return Ok(format!("rsa_fs_read_dir({view})"));
+                }
                 // IO surface (muse 49029):
                 // `std::io::read_to_string(std::io::stdin())` lowers
                 // to the `rsa_stdin_read_to_string` helper
@@ -14233,7 +14365,7 @@ fn lower_expr(
                 }
                 if p.starts_with("std::fs::") || p.starts_with("std::io::") {
                     return Err(RsaError::lower(format!(
-                        "in fn '{fname}': `{p}()` has no lowering in v1 (IO surface, muse 49029: std::env::args().collect(), std::fs::read_to_string(path), std::io::read_to_string(std::io::stdin()))"
+                        "in fn '{fname}': `{p}()` has no lowering in v1 (IO surface, muse 49029/49323: std::env::args().collect(), std::fs::read_to_string(path), std::fs::read_dir(path), std::io::read_to_string(std::io::stdin()))"
                     )));
                 }
                 // M3 Vec whitelist (m3-vec-probe/REPORT.md): only
@@ -14795,6 +14927,31 @@ fn lower_expr(
                     )?;
                     return Ok(format!("str_len({view})"));
                 }
+            }
+            // read_dir surface (muse 49323): DirEntry accessors.
+            // `.path()` / `.file_name()` lower to the helper
+            // struct fields; `.is_dir()` / `.is_file()` flatten
+            // native `file_type().is_dir()` / `.is_file()` to the
+            // kind tag (1=file, 2=dir, 3=symlink, probed). The
+            // subset has no user impl methods, so the name carries
+            // the check and SLA verifies the receiver shape.
+            if matches!(name.as_str(), "path" | "file_name" | "is_dir" | "is_file") {
+                if !args.is_empty() {
+                    return Err(RsaError::lower(format!(
+                        "in fn '{fname}': '.{name}()' takes no arguments"
+                    )));
+                }
+                let recv_s = lower_expr(recv, in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
+                return Ok(match name.as_str() {
+                    // Owned String copy (native PathBuf/OsString
+                    // deviation): a bare Str field cannot be
+                    // format!-copied by user code (moved-view
+                    // rejection, probed), so the accessor copies.
+                    "path" => format!("format(\"{{}}\", {recv_s}.path)"),
+                    "file_name" => format!("format(\"{{}}\", {recv_s}.name)"),
+                    "is_dir" => format!("({recv_s}.kind == 2)"),
+                    _ => format!("({recv_s}.kind == 1)"),
+                });
             }
             // M3 Vec whitelist (m3-vec-probe/REPORT.md): the SLA text
             // backend (a29ba05) surfaces exactly push / pop / remove /
@@ -16077,6 +16234,21 @@ mod tests {
         assert!(sla.contains("@import \"sla_std/wrap/io.sla\""), "{sla}");
         assert!(sla.contains("fn rsa_stdin_read_to_string() -> Result<Str, i32>"), "{sla}");
         assert!(sla.contains("let r = rsa_stdin_read_to_string();"), "{sla}");
+    }
+
+    #[test]
+    fn emits_fs_read_dir_with_helper_and_entry_methods() {
+        // read_dir surface (muse 49323): fs::read_dir(path) ->
+        // Result<Vec<DirEntry>, i32> eager; entry accessors flatten.
+        let sla = emit(
+            "fn main() -> i32 { let r = std::fs::read_dir(\"tree\"); match r { Ok(entries) => { for e in entries { if e.is_dir() { println!(\"d {}\", e.path()); } else if e.is_file() { println!(\"f {}\", e.file_name()); } } return 0; }, Err(e) => { println!(\"err={}\", e); return 2; }, } }",
+        );
+        assert!(sla.contains("@import \"sla_std/wrap/fs.sla\""), "{sla}");
+        assert!(sla.contains("struct RsaDirEntry"), "{sla}");
+        assert!(sla.contains("fn rsa_fs_read_dir(path: Str) -> Result<Vec<RsaDirEntry>, i32>"), "{sla}");
+        assert!(sla.contains("rsa_fs_read_dir(Str {"), "{sla}");
+        assert!(sla.contains(".kind == 2"), "{sla}");
+        assert!(sla.contains(".kind == 1"), "{sla}");
     }
 
     #[test]

@@ -10,7 +10,15 @@
 // command-line symlinks); hidden files are included (GNU -r
 // does; rg --files would skip them -- recorded difference).
 // Errors are i32 SA_STD_ERR codes (10 = PERMISSION_DENIED when no
-// host policy context allows the read).
+// host policy context allows the read; read_dir listing itself is
+// host-authority gated since muse 49416, like read_to_string).
+//
+// -i (muse 49416): ASCII case folding via to_ascii_lowercase on
+// both the pattern (once, in main) and each line. Non-ASCII bytes
+// are copied unchanged, so e.g. accented capitals do not fold --
+// GNU grep -i folds them in a UTF-8 locale (recorded difference);
+// in the C locale GNU folds ASCII only, matching this. Binary
+// detection and printed lines always use the original text.
 //
 // Known gaps (recorded, not hidden):
 // - eprintln! has no SLA form yet, so diagnostics go to stdout.
@@ -33,8 +41,90 @@ fn usage() -> i32 {
 }
 
 fn line_matches(line: &str, pattern: &str, ignore_case: bool) -> bool {
-    // ignore_case is rejected in main (no folding path yet).
+    // Non -i path only; -i goes through scan_folded below.
     return line.contains(pattern);
+}
+
+fn pop_hit(v: &mut Vec<i64>) -> i64 {
+    match v.pop() {
+        Some(x) => {
+            return x;
+        },
+        None => {
+            return -1 as i64;
+        },
+    }
+}
+
+// -i scan (muse 49416): fold the whole text once (pattern arrives
+// already folded from main), collect matching line numbers from
+// the folded text, then print the ORIGINAL lines in a second pass.
+// Folding line by line instead allocates per line and measured
+// super-linear in the runtime allocator (1MB 2.7s, 10MB >120s);
+// one whole-text fold is the fs-read accumulation shape.
+fn scan_folded(
+    text: String,
+    pattern: &str,
+    name: String,
+    show_prefix: bool,
+    show_numbers: bool,
+    count_only: bool,
+    list_only: bool,
+) -> i64 {
+    let binary: bool = text.contains("\0");
+    let folded = text.to_ascii_lowercase();
+    let mut hit_lines: Vec<i64> = Vec::new();
+    let mut lineno: i64 = 0;
+    for fline in folded.split("\n") {
+        lineno = lineno + 1;
+        if fline.contains(pattern) {
+            hit_lines.push(lineno);
+        }
+    }
+    let hits: i64 = hit_lines.len() as i64;
+    if list_only {
+        if hits > 0 {
+            println!("{}", name);
+        }
+        return hits;
+    }
+    if count_only {
+        if show_prefix {
+            println!("{}:{}", name, hits);
+        } else {
+            println!("{}", hits);
+        }
+        return hits;
+    }
+    if binary {
+        if hits > 0 {
+            println!("Binary file {} matches", name);
+        }
+        return hits;
+    }
+    let mut rev: Vec<i64> = Vec::new();
+    while hit_lines.len() > 0 {
+        let x = pop_hit(&mut hit_lines);
+        rev.push(x);
+    }
+    let mut next_hit: i64 = pop_hit(&mut rev);
+    let mut ln2: i64 = 0;
+    for oline in text.split("\n") {
+        ln2 = ln2 + 1;
+        if ln2 == next_hit {
+            if show_prefix && show_numbers {
+                println!("{}:{}:{}", name, ln2, oline);
+            } else if show_prefix {
+                println!("{}:{}", name, oline);
+            } else if show_numbers {
+                println!("{}:{}", ln2, oline);
+            } else {
+                println!("{}", oline);
+            }
+            next_hit = pop_hit(&mut rev);
+        }
+    }
+    return hits;
 }
 
 // Returns the number of matching lines. Prints per the mode flags.
@@ -50,6 +140,17 @@ fn scan(
     list_only: bool,
     ignore_case: bool,
 ) -> i64 {
+    if ignore_case {
+        return scan_folded(
+            text,
+            pattern,
+            name,
+            show_prefix,
+            show_numbers,
+            count_only,
+            list_only,
+        );
+    }
     let binary: bool = text.contains("\0");
     let mut hits: i64 = 0;
     let mut lineno: i64 = 0;
@@ -179,6 +280,13 @@ fn process_arg(
     pattern_box: &mut Vec<String>,
     files: &mut Vec<String>,
 ) -> i64 {
+    // `--` ends option parsing wherever it appears before the
+    // operands (GNU form: `grep PATTERN -- -leading`); classify_arg
+    // only sees pre-pattern args, so handle it here too.
+    if (*state & 64) == 0 && arg.len() == 2 && arg.contains("--") {
+        *state = *state | 64;
+        return 0;
+    }
     if (*state & 128) != 0 {
         files.push(arg);
         return 0;
@@ -522,10 +630,6 @@ fn main() -> i32 {
             return usage();
         }
     }
-    if (state & 8) != 0 {
-        println!("sagrep: -i has no folding path yet (recorded gap)");
-        return 2;
-    }
     if (state & 32) != 0 {
         // --files DIR: the first operand is the directory; extra
         // operands are a usage error in this form.
@@ -556,7 +660,7 @@ fn main() -> i32 {
         Some(p) => p,
         None => id_str(format!("{}", "")),
     };
-    let pattern_raw = format!("{}", pattern);
+    let mut pattern_raw = format!("{}", pattern);
     if pattern_raw.len() == 0 {
         println!("sagrep: empty pattern");
         return 2;
@@ -565,6 +669,13 @@ fn main() -> i32 {
     let count_only: bool = (state & 2) != 0;
     let list_only: bool = (state & 4) != 0;
     let ignore_case: bool = (state & 8) != 0;
+    if ignore_case {
+        // Fold the pattern once; lines fold in line_matches. The
+        // format! copy keeps pattern_raw a raw String so the
+        // &pattern_raw call sites below keep their Str-view form
+        // (borrowing a folded Str value is still post-M4).
+        pattern_raw = format!("{}", pattern_raw.to_ascii_lowercase());
+    }
     if files.len() == 0 && (state & 16) != 0 {
         files.push(id_str(format!("{}", ".")));
     }

@@ -232,6 +232,22 @@ fn rsa_stdin_read_to_string() -> Result<Str, i32> {
     return Ok(str_from_bytes_v(all));
 }
 
+fn rsa_str_ascii_lower(s: Str) -> Str {
+    let bytes: Vec<u8> = Vec::new();
+    let view = __slice_view(s.ptr as ptr, s.len);
+    let i: u64 = 0;
+    while i < s.len {
+        let b = view[i];
+        if b >= 65 && b <= 90 {
+            bytes.push(b + 32);
+        } else {
+            bytes.push(b);
+        };
+        i = i + 1;
+    }
+    return str_from_bytes_v(bytes);
+}
+
 fn rsa_str_split_collect(s: Str, sep: Str) -> Vec<Str> {
     let parts: Vec<Str> = Vec::new();
     let start: u64 = 0;
@@ -282,7 +298,81 @@ fn line_matches(line: Str, pattern: Str, ignore_case: bool) -> bool {
     return (sla_string_index_of(line.ptr as ptr, line.len, pattern.ptr as ptr, pattern.len, 0) >= 0);
 }
 
+fn pop_hit(v: &Vec<i64>) -> i64 {
+    match v.pop() {
+    Some(x) => { return x;
+},
+    None => { return (-(1 as i64));
+},
+};
+    return 0;
+}
+
+fn scan_folded(text: Str, pattern: Str, name: Str, show_prefix: bool, show_numbers: bool, count_only: bool, list_only: bool) -> i64 {
+    let binary: bool = (sla_string_index_of(text.ptr as ptr, text.len, STR_PTR("\0"), STR_LEN("\0"), 0) >= 0);
+    let folded = rsa_str_ascii_lower(text);
+    let hit_lines: Vec<i64> = Vec::new();
+    let lineno: i64 = 0;
+    let __s09_fline_parts: Vec<Str> = rsa_str_split_collect(folded, str_from_rune(10));
+    for __m3_fline_idx in 0..len(__s09_fline_parts) {
+        let fline = __s09_fline_parts[__m3_fline_idx];
+        lineno = (lineno + 1);
+        if (sla_string_index_of(fline.ptr as ptr, fline.len, pattern.ptr as ptr, pattern.len, 0) >= 0) {
+            hit_lines.push(lineno);
+        };
+    }
+    let hits: i64 = (hit_lines.len() as i64);
+    if list_only {
+        if (hits > 0) {
+            println("{}", format("{}", name));
+        };
+        return hits;
+    };
+    if count_only {
+        if show_prefix {
+            println("{}", format("{}:{}", name, hits));
+        } else {
+            println("{}", format("{}", hits));
+        };
+        return hits;
+    };
+    if binary {
+        if (hits > 0) {
+            println("{}", format("Binary file {} matches", name));
+        };
+        return hits;
+    };
+    let rev: Vec<i64> = Vec::new();
+    while (hit_lines.len() > 0) {
+        let x = pop_hit(&hit_lines);
+        rev.push(x);
+    }
+    let next_hit: i64 = pop_hit(&rev);
+    let ln2: i64 = 0;
+    let __s09_oline_parts: Vec<Str> = rsa_str_split_collect(text, str_from_rune(10));
+    for __m3_oline_idx in 0..len(__s09_oline_parts) {
+        let oline = __s09_oline_parts[__m3_oline_idx];
+        ln2 = (ln2 + 1);
+        if (ln2 == next_hit) {
+            if (if show_prefix { show_numbers } else { false }) {
+                println("{}", format("{}:{}:{}", name, ln2, oline));
+            } else if show_prefix {
+                println("{}", format("{}:{}", name, oline));
+            } else if show_numbers {
+                println("{}", format("{}:{}", ln2, oline));
+            } else {
+                println("{}", format("{}", oline));
+            };
+            next_hit = pop_hit(&rev);
+        };
+    }
+    return hits;
+}
+
 fn scan(text: Str, pattern: Str, name: Str, show_prefix: bool, show_numbers: bool, count_only: bool, list_only: bool, ignore_case: bool) -> i64 {
+    if ignore_case {
+        return scan_folded(text, pattern, name, show_prefix, show_numbers, count_only, list_only);
+    };
     let binary: bool = (sla_string_index_of(text.ptr as ptr, text.len, STR_PTR("\0"), STR_LEN("\0"), 0) >= 0);
     let hits: i64 = 0;
     let lineno: i64 = 0;
@@ -387,6 +477,10 @@ fn classify_arg(arg: Str, state: &i64) -> Str {
 }
 
 fn process_arg(arg: Str, state: &i64, pattern_box: &Vec<Str>, files: &Vec<Str>) -> i64 {
+    if (if (if ((*state & 64) == 0) { (str_len(arg) == 2) } else { false }) { (sla_string_index_of(arg.ptr as ptr, arg.len, STR_PTR("--"), STR_LEN("--"), 0) >= 0) } else { false }) {
+        *state = (*state | 64);
+        return 0;
+    };
     if ((*state & 128) != 0) {
         files.push(arg);
         return 0;
@@ -601,10 +695,6 @@ fn main() -> i32 {
             return usage();
         };
     }
-    if ((state & 8) != 0) {
-        println("{}", format("sagrep: -i has no folding path yet (recorded gap)"));
-        return 2;
-    };
     if ((state & 32) != 0) {
         if ((state & 128) == 0) {
             return usage();
@@ -644,6 +734,9 @@ id_str(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_1)) as u64, len: STR_LEN(
     let count_only: bool = ((state & 2) != 0);
     let list_only: bool = ((state & 4) != 0);
     let ignore_case: bool = ((state & 8) != 0);
+    if ignore_case {
+        pattern_raw = format("{}", rsa_str_ascii_lower(Str { ptr: STR_PTR(STRING_BUF_AS_STR(pattern_raw)) as u64, len: STR_LEN(STRING_BUF_AS_STR(pattern_raw)) }));
+    };
     if (if (files.len() == 0) { ((state & 16) != 0) } else { false }) {
         let __s05_view_2 = format("{}", ".");
         files.push(id_str(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_2)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_2)) }));

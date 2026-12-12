@@ -97,3 +97,11 @@ refreshed: 2026-12-12 11:37:17 CST on 25027, source dir /media/vdb/ruili/sagrep-
 - driver branches on sarust remote: rust2asm-argv-fs-stdin d4f72c89c7f15b487de69ec12dc249177153ad04, rust2asm-read-dir 95e64d8d005e523b1957c9e660e04ce152233f6c (ls-remote verified)
 - current readings per RESULT-49323.md: GNU grep -F MATCH 15/15 + recursive 9/9; 100MB -c 13-20s (was 100KB >120s timeout); eight-grid formal verify not re-run, -i still unsupported rc2
 - excluded as before: corpus big.txt/perf corpora, binaries, *.o, caches
+
+## refresh3 (muse 49416)
+refreshed: 2026-12-12 12:21:35 CST on 25027, source dir /media/vdb/ruili/sagrep-rsa
+- sagrep.rsa replaced with -i ASCII-fold version: 755 lines, md5 faa37b6d7e19d16994a0fb59234d5fe6
+- sagrep.sla replaced with emitted SLA: 794 lines, md5 912eb719c847d9b9c304bf72555ec5f0
+- RESULT-49416.md added: 119 lines, md5 c3e4e6128749a59e3bc9e2b06e91edfb (split view accepted; read_dir host-authority gate sci read-dir-gate-49416 ac1fac191b6723c95d03ab070febf921e97edffa; -i folding via rust2asm-ascii-lower-49416 e960ef3f80aa2f7fbc6f15c52101e1d8a82ec5c6)
+- current readings per RESULT-49416.md: GNU grep -F MATCH 15/15 + recursive 9/9 + -i 13/15 (2 registered DIFF: binary diagnostic channel, non-ASCII fold); read_dir gate probe 29 PASS, fs-mutation regression 142 PASS
+- excluded as before: corpora, binaries, *.o, caches

@@ -305,6 +305,120 @@ fn rsa_str_slice(s: Str, lo: u64, hi: u64) -> Str {
     return str_slice(s, lo, hi);
 }
 
+fn rsa_memchr(s: Str, byte: u64, from: u64) -> i64 {
+    if from >= s.len {
+        return -1 as i64;
+    };
+    let view = __slice_view(s.ptr as ptr, s.len);
+    let ones: u64 = 72340172838076673;
+    let hi: u64 = ones * 128;
+    let bcast: u64 = byte * ones;
+    let words: u64 = s.len / 8;
+    let w: &[u64] = __slice_view(s.ptr as ptr, words);
+    let wi: u64 = from / 8;
+    while wi < words {
+        let v = w[wi] ^ bcast;
+        let m = (v - ones) & (0 - v - 1) & hi;
+        if m != 0 {
+            let i: u64 = wi * 8;
+            if i < from {
+                i = from;
+            };
+            let end: u64 = wi * 8 + 8;
+            while i < end {
+                if view[i] as u64 == byte {
+                    return i as i64;
+                };
+                i = i + 1;
+            }
+        };
+        wi = wi + 1;
+    }
+    let i: u64 = words * 8;
+    if i < from {
+        i = from;
+    };
+    while i < s.len {
+        if view[i] as u64 == byte {
+            return i as i64;
+        };
+        i = i + 1;
+    }
+    return -1 as i64;
+}
+
+fn rsa_str_contains(s: Str, ndl: Str) -> bool {
+    if ndl.len == 0 {
+        return true;
+    };
+    if ndl.len > s.len {
+        return false;
+    };
+    let nview = __slice_view(ndl.ptr as ptr, ndl.len);
+    if ndl.len == 1 {
+        return rsa_memchr(s, nview[0] as u64, 0) >= 0;
+    };
+    let view = __slice_view(s.ptr as ptr, s.len);
+    let first = nview[0];
+    let last: u64 = s.len - ndl.len;
+    let ones: u64 = 72340172838076673;
+    let hi: u64 = ones * 128;
+    let bcast: u64 = (first as u64) * ones;
+    let words: u64 = s.len / 8;
+    let w: &[u64] = __slice_view(s.ptr as ptr, words);
+    let wi: u64 = 0;
+    while wi < words {
+        let v = w[wi] ^ bcast;
+        let m = (v - ones) & (0 - v - 1) & hi;
+        if m != 0 {
+            let i: u64 = wi * 8;
+            let end: u64 = wi * 8 + 8;
+            if end > last + 1 {
+                end = last + 1;
+            };
+            while i < end {
+                if view[i] == first {
+                    let j: u64 = 1;
+                    let ok: bool = true;
+                    while j < ndl.len {
+                        if view[i + j] != nview[j] {
+                            ok = false;
+                            j = ndl.len;
+                        } else {
+                            j = j + 1;
+                        };
+                    }
+                    if ok {
+                        return true;
+                    };
+                };
+                i = i + 1;
+            }
+        };
+        wi = wi + 1;
+    }
+    let i: u64 = words * 8;
+    while i <= last {
+        if view[i] == first {
+            let j: u64 = 1;
+            let ok: bool = true;
+            while j < ndl.len {
+                if view[i + j] != nview[j] {
+                    ok = false;
+                    j = ndl.len;
+                } else {
+                    j = j + 1;
+                };
+            }
+            if ok {
+                return true;
+            };
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
 fn rsa_str_index_of(s: Str, ndl: Str, from: u64) -> i64 {
     if ndl.len == 0 {
         if from > s.len {
@@ -315,8 +429,11 @@ fn rsa_str_index_of(s: Str, ndl: Str, from: u64) -> i64 {
     if ndl.len > s.len {
         return -1 as i64;
     };
-    let view = __slice_view(s.ptr as ptr, s.len);
     let nview = __slice_view(ndl.ptr as ptr, ndl.len);
+    if ndl.len == 1 {
+        return rsa_memchr(s, nview[0] as u64, from);
+    };
+    let view = __slice_view(s.ptr as ptr, s.len);
     let first = nview[0];
     let last: u64 = s.len - ndl.len;
     if from > last {
@@ -328,8 +445,7 @@ fn rsa_str_index_of(s: Str, ndl: Str, from: u64) -> i64 {
     let words: u64 = s.len / 8;
     let w: &[u64] = __slice_view(s.ptr as ptr, words);
     let wi: u64 = from / 8;
-    let wlast: u64 = last / 8;
-    while wi < words && wi <= wlast {
+    while wi < words {
         let v = w[wi] ^ bcast;
         let m = (v - ones) & (0 - v - 1) & hi;
         if m != 0 {
@@ -529,8 +645,39 @@ fn is_hidden_name(name: Str) -> bool {
     let __s09_part_sep: Str = Str { ptr: STR_PTR(".") as u64, len: STR_LEN(".") };
     let __s09_part_start: u64 = 0;
     let __s09_part_done: u64 = 0;
+    let __s09_part_view = __slice_view(__s09_part_src.ptr as ptr, __s09_part_src.len);
+    let __s09_part_ones: u64 = 72340172838076673;
+    let __s09_part_hi: u64 = __s09_part_ones * 128;
+    let __s09_part_bcast: u64 = 46 * __s09_part_ones;
+    let __s09_part_words: u64 = __s09_part_src.len / 8;
+    let __s09_part_w: &[u64] = __slice_view(__s09_part_src.ptr as ptr, __s09_part_words);
     while __s09_part_done == 0 {
-        let __s09_part_idx = rsa_str_index_of(__s09_part_src, __s09_part_sep, __s09_part_start);
+        let __s09_part_idx: i64 = -1 as i64;
+        if __s09_part_start < __s09_part_src.len {
+            let __s09_part_wi: u64 = __s09_part_start / 8;
+            while __s09_part_wi < __s09_part_words && __s09_part_idx < 0 {
+                let __s09_part_v = __s09_part_w[__s09_part_wi] ^ __s09_part_bcast;
+                let __s09_part_m = (__s09_part_v - __s09_part_ones) & (0 - __s09_part_v - 1) & __s09_part_hi;
+                if __s09_part_m != 0 {
+                    let __s09_part_i: u64 = __s09_part_wi * 8;
+                    if __s09_part_i < __s09_part_start { __s09_part_i = __s09_part_start; };
+                    let __s09_part_end: u64 = __s09_part_wi * 8 + 8;
+                    while __s09_part_i < __s09_part_end && __s09_part_idx < 0 {
+                        if __s09_part_view[__s09_part_i] == 46 { __s09_part_idx = __s09_part_i as i64; };
+                        __s09_part_i = __s09_part_i + 1;
+                    }
+                };
+                __s09_part_wi = __s09_part_wi + 1;
+            }
+            if __s09_part_idx < 0 {
+                let __s09_part_i: u64 = __s09_part_words * 8;
+                if __s09_part_i < __s09_part_start { __s09_part_i = __s09_part_start; };
+                while __s09_part_i < __s09_part_src.len && __s09_part_idx < 0 {
+                    if __s09_part_view[__s09_part_i] == 46 { __s09_part_idx = __s09_part_i as i64; };
+                    __s09_part_i = __s09_part_i + 1;
+                }
+            };
+        };
         let part: Str = str_slice(__s09_part_src, __s09_part_start, __s09_part_src.len);
         if __s09_part_idx >= 0 {
             part = str_slice(__s09_part_src, __s09_part_start, __s09_part_idx as u64);
@@ -557,8 +704,39 @@ fn collapse_last_slash_run(path: Str) -> Str {
     let __s09_part_sep_2: Str = Str { ptr: STR_PTR("/") as u64, len: STR_LEN("/") };
     let __s09_part_start_2: u64 = 0;
     let __s09_part_done_2: u64 = 0;
+    let __s09_part_view_2 = __slice_view(__s09_part_src_2.ptr as ptr, __s09_part_src_2.len);
+    let __s09_part_ones_2: u64 = 72340172838076673;
+    let __s09_part_hi_2: u64 = __s09_part_ones_2 * 128;
+    let __s09_part_bcast_2: u64 = 47 * __s09_part_ones_2;
+    let __s09_part_words_2: u64 = __s09_part_src_2.len / 8;
+    let __s09_part_w_2: &[u64] = __slice_view(__s09_part_src_2.ptr as ptr, __s09_part_words_2);
     while __s09_part_done_2 == 0 {
-        let __s09_part_idx_2 = rsa_str_index_of(__s09_part_src_2, __s09_part_sep_2, __s09_part_start_2);
+        let __s09_part_idx_2: i64 = -1 as i64;
+        if __s09_part_start_2 < __s09_part_src_2.len {
+            let __s09_part_wi_2: u64 = __s09_part_start_2 / 8;
+            while __s09_part_wi_2 < __s09_part_words_2 && __s09_part_idx_2 < 0 {
+                let __s09_part_v_2 = __s09_part_w_2[__s09_part_wi_2] ^ __s09_part_bcast_2;
+                let __s09_part_m_2 = (__s09_part_v_2 - __s09_part_ones_2) & (0 - __s09_part_v_2 - 1) & __s09_part_hi_2;
+                if __s09_part_m_2 != 0 {
+                    let __s09_part_i_2: u64 = __s09_part_wi_2 * 8;
+                    if __s09_part_i_2 < __s09_part_start_2 { __s09_part_i_2 = __s09_part_start_2; };
+                    let __s09_part_end_2: u64 = __s09_part_wi_2 * 8 + 8;
+                    while __s09_part_i_2 < __s09_part_end_2 && __s09_part_idx_2 < 0 {
+                        if __s09_part_view_2[__s09_part_i_2] == 47 { __s09_part_idx_2 = __s09_part_i_2 as i64; };
+                        __s09_part_i_2 = __s09_part_i_2 + 1;
+                    }
+                };
+                __s09_part_wi_2 = __s09_part_wi_2 + 1;
+            }
+            if __s09_part_idx_2 < 0 {
+                let __s09_part_i_2: u64 = __s09_part_words_2 * 8;
+                if __s09_part_i_2 < __s09_part_start_2 { __s09_part_i_2 = __s09_part_start_2; };
+                while __s09_part_i_2 < __s09_part_src_2.len && __s09_part_idx_2 < 0 {
+                    if __s09_part_view_2[__s09_part_i_2] == 47 { __s09_part_idx_2 = __s09_part_i_2 as i64; };
+                    __s09_part_i_2 = __s09_part_i_2 + 1;
+                }
+            };
+        };
         let part: Str = str_slice(__s09_part_src_2, __s09_part_start_2, __s09_part_src_2.len);
         if __s09_part_idx_2 >= 0 {
             part = str_slice(__s09_part_src_2, __s09_part_start_2, __s09_part_idx_2 as u64);
@@ -580,8 +758,39 @@ fn collapse_last_slash_run(path: Str) -> Str {
     let __s09_seg_sep_3: Str = Str { ptr: STR_PTR("/") as u64, len: STR_LEN("/") };
     let __s09_seg_start_3: u64 = 0;
     let __s09_seg_done_3: u64 = 0;
+    let __s09_seg_view_3 = __slice_view(__s09_seg_src_3.ptr as ptr, __s09_seg_src_3.len);
+    let __s09_seg_ones_3: u64 = 72340172838076673;
+    let __s09_seg_hi_3: u64 = __s09_seg_ones_3 * 128;
+    let __s09_seg_bcast_3: u64 = 47 * __s09_seg_ones_3;
+    let __s09_seg_words_3: u64 = __s09_seg_src_3.len / 8;
+    let __s09_seg_w_3: &[u64] = __slice_view(__s09_seg_src_3.ptr as ptr, __s09_seg_words_3);
     while __s09_seg_done_3 == 0 {
-        let __s09_seg_idx_3 = rsa_str_index_of(__s09_seg_src_3, __s09_seg_sep_3, __s09_seg_start_3);
+        let __s09_seg_idx_3: i64 = -1 as i64;
+        if __s09_seg_start_3 < __s09_seg_src_3.len {
+            let __s09_seg_wi_3: u64 = __s09_seg_start_3 / 8;
+            while __s09_seg_wi_3 < __s09_seg_words_3 && __s09_seg_idx_3 < 0 {
+                let __s09_seg_v_3 = __s09_seg_w_3[__s09_seg_wi_3] ^ __s09_seg_bcast_3;
+                let __s09_seg_m_3 = (__s09_seg_v_3 - __s09_seg_ones_3) & (0 - __s09_seg_v_3 - 1) & __s09_seg_hi_3;
+                if __s09_seg_m_3 != 0 {
+                    let __s09_seg_i_3: u64 = __s09_seg_wi_3 * 8;
+                    if __s09_seg_i_3 < __s09_seg_start_3 { __s09_seg_i_3 = __s09_seg_start_3; };
+                    let __s09_seg_end_3: u64 = __s09_seg_wi_3 * 8 + 8;
+                    while __s09_seg_i_3 < __s09_seg_end_3 && __s09_seg_idx_3 < 0 {
+                        if __s09_seg_view_3[__s09_seg_i_3] == 47 { __s09_seg_idx_3 = __s09_seg_i_3 as i64; };
+                        __s09_seg_i_3 = __s09_seg_i_3 + 1;
+                    }
+                };
+                __s09_seg_wi_3 = __s09_seg_wi_3 + 1;
+            }
+            if __s09_seg_idx_3 < 0 {
+                let __s09_seg_i_3: u64 = __s09_seg_words_3 * 8;
+                if __s09_seg_i_3 < __s09_seg_start_3 { __s09_seg_i_3 = __s09_seg_start_3; };
+                while __s09_seg_i_3 < __s09_seg_src_3.len && __s09_seg_idx_3 < 0 {
+                    if __s09_seg_view_3[__s09_seg_i_3] == 47 { __s09_seg_idx_3 = __s09_seg_i_3 as i64; };
+                    __s09_seg_i_3 = __s09_seg_i_3 + 1;
+                }
+            };
+        };
         let seg: Str = str_slice(__s09_seg_src_3, __s09_seg_start_3, __s09_seg_src_3.len);
         if __s09_seg_idx_3 >= 0 {
             seg = str_slice(__s09_seg_src_3, __s09_seg_start_3, __s09_seg_idx_3 as u64);
@@ -645,12 +854,8 @@ fn usage() -> i32 {
     return 2;
 }
 
-fn line_matches(line: Str, pattern: Str, ignore_case: bool) -> bool {
-    return (rsa_str_index_of(line, pattern, 0) >= 0);
-}
-
 fn scan_folded(text: Str, pattern: Str, name: Str, show_prefix: bool, show_numbers: bool, count_only: bool, list_only: bool) -> i64 {
-    let binary: bool = (rsa_str_index_of(text, Str { ptr: STR_PTR("\0") as u64, len: STR_LEN("\0") }, 0) >= 0);
+    let binary: bool = rsa_str_contains(text, Str { ptr: STR_PTR("\0") as u64, len: STR_LEN("\0") });
     let folded = rsa_str_ascii_lower(text);
     let hits: i64 = 0;
     let lineno: i64 = 0;
@@ -661,8 +866,39 @@ fn scan_folded(text: Str, pattern: Str, name: Str, show_prefix: bool, show_numbe
     let __s09_fline_sep_5: Str = str_from_rune(10);
     let __s09_fline_start_5: u64 = 0;
     let __s09_fline_done_5: u64 = 0;
+    let __s09_fline_view_5 = __slice_view(__s09_fline_src_5.ptr as ptr, __s09_fline_src_5.len);
+    let __s09_fline_ones_5: u64 = 72340172838076673;
+    let __s09_fline_hi_5: u64 = __s09_fline_ones_5 * 128;
+    let __s09_fline_bcast_5: u64 = 10 * __s09_fline_ones_5;
+    let __s09_fline_words_5: u64 = __s09_fline_src_5.len / 8;
+    let __s09_fline_w_5: &[u64] = __slice_view(__s09_fline_src_5.ptr as ptr, __s09_fline_words_5);
     while __s09_fline_done_5 == 0 {
-        let __s09_fline_idx_5 = rsa_str_index_of(__s09_fline_src_5, __s09_fline_sep_5, __s09_fline_start_5);
+        let __s09_fline_idx_5: i64 = -1 as i64;
+        if __s09_fline_start_5 < __s09_fline_src_5.len {
+            let __s09_fline_wi_5: u64 = __s09_fline_start_5 / 8;
+            while __s09_fline_wi_5 < __s09_fline_words_5 && __s09_fline_idx_5 < 0 {
+                let __s09_fline_v_5 = __s09_fline_w_5[__s09_fline_wi_5] ^ __s09_fline_bcast_5;
+                let __s09_fline_m_5 = (__s09_fline_v_5 - __s09_fline_ones_5) & (0 - __s09_fline_v_5 - 1) & __s09_fline_hi_5;
+                if __s09_fline_m_5 != 0 {
+                    let __s09_fline_i_5: u64 = __s09_fline_wi_5 * 8;
+                    if __s09_fline_i_5 < __s09_fline_start_5 { __s09_fline_i_5 = __s09_fline_start_5; };
+                    let __s09_fline_end_5: u64 = __s09_fline_wi_5 * 8 + 8;
+                    while __s09_fline_i_5 < __s09_fline_end_5 && __s09_fline_idx_5 < 0 {
+                        if __s09_fline_view_5[__s09_fline_i_5] == 10 { __s09_fline_idx_5 = __s09_fline_i_5 as i64; };
+                        __s09_fline_i_5 = __s09_fline_i_5 + 1;
+                    }
+                };
+                __s09_fline_wi_5 = __s09_fline_wi_5 + 1;
+            }
+            if __s09_fline_idx_5 < 0 {
+                let __s09_fline_i_5: u64 = __s09_fline_words_5 * 8;
+                if __s09_fline_i_5 < __s09_fline_start_5 { __s09_fline_i_5 = __s09_fline_start_5; };
+                while __s09_fline_i_5 < __s09_fline_src_5.len && __s09_fline_idx_5 < 0 {
+                    if __s09_fline_view_5[__s09_fline_i_5] == 10 { __s09_fline_idx_5 = __s09_fline_i_5 as i64; };
+                    __s09_fline_i_5 = __s09_fline_i_5 + 1;
+                }
+            };
+        };
         let fline: Str = str_slice(__s09_fline_src_5, __s09_fline_start_5, __s09_fline_src_5.len);
         if __s09_fline_idx_5 >= 0 {
             fline = str_slice(__s09_fline_src_5, __s09_fline_start_5, __s09_fline_idx_5 as u64);
@@ -671,7 +907,7 @@ fn scan_folded(text: Str, pattern: Str, name: Str, show_prefix: bool, show_numbe
             __s09_fline_done_5 = 1;
         };
         lineno = (lineno + 1);
-        if (rsa_str_index_of(fline, pattern, 0) >= 0) {
+        if rsa_str_contains(fline, pattern) {
             hits = (hits + 1);
             if (if (if (!count_only) { (!list_only) } else { false }) { (!binary) } else { false }) {
                 let __ib_guard_0 = rsa_str_slice(text, (offset) as u64, ((offset + str_len(fline))) as u64);
@@ -726,7 +962,7 @@ fn scan(text: Str, pattern: Str, name: Str, show_prefix: bool, show_numbers: boo
     if ignore_case {
         return scan_folded(text, pattern, name, show_prefix, show_numbers, count_only, list_only);
     };
-    let binary: bool = (rsa_str_index_of(text, Str { ptr: STR_PTR("\0") as u64, len: STR_LEN("\0") }, 0) >= 0);
+    let binary: bool = rsa_str_contains(text, Str { ptr: STR_PTR("\0") as u64, len: STR_LEN("\0") });
     let hits: i64 = 0;
     let lineno: i64 = 0;
     let __bw_out_buf: Vec<u8> = rsa_buf_new();
@@ -735,8 +971,39 @@ fn scan(text: Str, pattern: Str, name: Str, show_prefix: bool, show_numbers: boo
     let __s09_line_sep_6: Str = str_from_rune(10);
     let __s09_line_start_6: u64 = 0;
     let __s09_line_done_6: u64 = 0;
+    let __s09_line_view_6 = __slice_view(__s09_line_src_6.ptr as ptr, __s09_line_src_6.len);
+    let __s09_line_ones_6: u64 = 72340172838076673;
+    let __s09_line_hi_6: u64 = __s09_line_ones_6 * 128;
+    let __s09_line_bcast_6: u64 = 10 * __s09_line_ones_6;
+    let __s09_line_words_6: u64 = __s09_line_src_6.len / 8;
+    let __s09_line_w_6: &[u64] = __slice_view(__s09_line_src_6.ptr as ptr, __s09_line_words_6);
     while __s09_line_done_6 == 0 {
-        let __s09_line_idx_6 = rsa_str_index_of(__s09_line_src_6, __s09_line_sep_6, __s09_line_start_6);
+        let __s09_line_idx_6: i64 = -1 as i64;
+        if __s09_line_start_6 < __s09_line_src_6.len {
+            let __s09_line_wi_6: u64 = __s09_line_start_6 / 8;
+            while __s09_line_wi_6 < __s09_line_words_6 && __s09_line_idx_6 < 0 {
+                let __s09_line_v_6 = __s09_line_w_6[__s09_line_wi_6] ^ __s09_line_bcast_6;
+                let __s09_line_m_6 = (__s09_line_v_6 - __s09_line_ones_6) & (0 - __s09_line_v_6 - 1) & __s09_line_hi_6;
+                if __s09_line_m_6 != 0 {
+                    let __s09_line_i_6: u64 = __s09_line_wi_6 * 8;
+                    if __s09_line_i_6 < __s09_line_start_6 { __s09_line_i_6 = __s09_line_start_6; };
+                    let __s09_line_end_6: u64 = __s09_line_wi_6 * 8 + 8;
+                    while __s09_line_i_6 < __s09_line_end_6 && __s09_line_idx_6 < 0 {
+                        if __s09_line_view_6[__s09_line_i_6] == 10 { __s09_line_idx_6 = __s09_line_i_6 as i64; };
+                        __s09_line_i_6 = __s09_line_i_6 + 1;
+                    }
+                };
+                __s09_line_wi_6 = __s09_line_wi_6 + 1;
+            }
+            if __s09_line_idx_6 < 0 {
+                let __s09_line_i_6: u64 = __s09_line_words_6 * 8;
+                if __s09_line_i_6 < __s09_line_start_6 { __s09_line_i_6 = __s09_line_start_6; };
+                while __s09_line_i_6 < __s09_line_src_6.len && __s09_line_idx_6 < 0 {
+                    if __s09_line_view_6[__s09_line_i_6] == 10 { __s09_line_idx_6 = __s09_line_i_6 as i64; };
+                    __s09_line_i_6 = __s09_line_i_6 + 1;
+                }
+            };
+        };
         let line: Str = str_slice(__s09_line_src_6, __s09_line_start_6, __s09_line_src_6.len);
         if __s09_line_idx_6 >= 0 {
             line = str_slice(__s09_line_src_6, __s09_line_start_6, __s09_line_idx_6 as u64);
@@ -745,7 +1012,7 @@ fn scan(text: Str, pattern: Str, name: Str, show_prefix: bool, show_numbers: boo
             __s09_line_done_6 = 1;
         };
         lineno = (lineno + 1);
-        if line_matches(line, pattern, ignore_case) {
+        if rsa_str_contains(line, pattern) {
             hits = (hits + 1);
             if (if (if (!count_only) { (!list_only) } else { false }) { (!binary) } else { false }) {
                 if (if show_prefix { show_numbers } else { false }) {
@@ -805,25 +1072,56 @@ return (((-1) << 32) >> 32);
 }
 
 fn classify_arg(arg: Str, state: &i64) -> Str {
-    if (if (if ((*state & 64) == 0) { (str_len(arg) == 2) } else { false }) { (rsa_str_index_of(arg, Str { ptr: STR_PTR("--") as u64, len: STR_LEN("--") }, 0) >= 0) } else { false }) {
+    if (if (if ((*state & 64) == 0) { (str_len(arg) == 2) } else { false }) { rsa_str_contains(arg, Str { ptr: STR_PTR("--") as u64, len: STR_LEN("--") }) } else { false }) {
         *state = (*state | 64);
         let __s05_view_0 = format("{}", "");
         return str_from_bytes(STR_PTR(STRING_BUF_AS_STR(__s05_view_0)) as u64, STR_LEN(STRING_BUF_AS_STR(__s05_view_0)));
     };
-    if (if (if ((*state & 64) == 0) { (str_len(arg) == 7) } else { false }) { (rsa_str_index_of(arg, Str { ptr: STR_PTR("--files") as u64, len: STR_LEN("--files") }, 0) >= 0) } else { false }) {
+    if (if (if ((*state & 64) == 0) { (str_len(arg) == 7) } else { false }) { rsa_str_contains(arg, Str { ptr: STR_PTR("--files") as u64, len: STR_LEN("--files") }) } else { false }) {
         *state = (*state | 32);
         let __s05_view_1 = format("{}", "");
         return str_from_bytes(STR_PTR(STRING_BUF_AS_STR(__s05_view_1)) as u64, STR_LEN(STRING_BUF_AS_STR(__s05_view_1)));
     };
-    if (if (if ((*state & 64) == 0) { (str_len(arg) >= 2) } else { false }) { (rsa_str_index_of(arg, Str { ptr: STR_PTR("-") as u64, len: STR_LEN("-") }, 0) >= 0) } else { false }) {
+    if (if (if ((*state & 64) == 0) { (str_len(arg) >= 2) } else { false }) { rsa_str_contains(arg, Str { ptr: STR_PTR("-") as u64, len: STR_LEN("-") }) } else { false }) {
         let starts_dash: bool = false;
         let seen_part: bool = false;
         let __s09_part_src_7: Str = Str { ptr: (arg).ptr, len: (arg).len };
         let __s09_part_sep_7: Str = Str { ptr: STR_PTR("-") as u64, len: STR_LEN("-") };
         let __s09_part_start_7: u64 = 0;
         let __s09_part_done_7: u64 = 0;
+        let __s09_part_view_7 = __slice_view(__s09_part_src_7.ptr as ptr, __s09_part_src_7.len);
+        let __s09_part_ones_7: u64 = 72340172838076673;
+        let __s09_part_hi_7: u64 = __s09_part_ones_7 * 128;
+        let __s09_part_bcast_7: u64 = 45 * __s09_part_ones_7;
+        let __s09_part_words_7: u64 = __s09_part_src_7.len / 8;
+        let __s09_part_w_7: &[u64] = __slice_view(__s09_part_src_7.ptr as ptr, __s09_part_words_7);
         while __s09_part_done_7 == 0 {
-            let __s09_part_idx_7 = rsa_str_index_of(__s09_part_src_7, __s09_part_sep_7, __s09_part_start_7);
+            let __s09_part_idx_7: i64 = -1 as i64;
+            if __s09_part_start_7 < __s09_part_src_7.len {
+                let __s09_part_wi_7: u64 = __s09_part_start_7 / 8;
+                while __s09_part_wi_7 < __s09_part_words_7 && __s09_part_idx_7 < 0 {
+                    let __s09_part_v_7 = __s09_part_w_7[__s09_part_wi_7] ^ __s09_part_bcast_7;
+                    let __s09_part_m_7 = (__s09_part_v_7 - __s09_part_ones_7) & (0 - __s09_part_v_7 - 1) & __s09_part_hi_7;
+                    if __s09_part_m_7 != 0 {
+                        let __s09_part_i_7: u64 = __s09_part_wi_7 * 8;
+                        if __s09_part_i_7 < __s09_part_start_7 { __s09_part_i_7 = __s09_part_start_7; };
+                        let __s09_part_end_7: u64 = __s09_part_wi_7 * 8 + 8;
+                        while __s09_part_i_7 < __s09_part_end_7 && __s09_part_idx_7 < 0 {
+                            if __s09_part_view_7[__s09_part_i_7] == 45 { __s09_part_idx_7 = __s09_part_i_7 as i64; };
+                            __s09_part_i_7 = __s09_part_i_7 + 1;
+                        }
+                    };
+                    __s09_part_wi_7 = __s09_part_wi_7 + 1;
+                }
+                if __s09_part_idx_7 < 0 {
+                    let __s09_part_i_7: u64 = __s09_part_words_7 * 8;
+                    if __s09_part_i_7 < __s09_part_start_7 { __s09_part_i_7 = __s09_part_start_7; };
+                    while __s09_part_i_7 < __s09_part_src_7.len && __s09_part_idx_7 < 0 {
+                        if __s09_part_view_7[__s09_part_i_7] == 45 { __s09_part_idx_7 = __s09_part_i_7 as i64; };
+                        __s09_part_i_7 = __s09_part_i_7 + 1;
+                    }
+                };
+            };
             let part: Str = str_slice(__s09_part_src_7, __s09_part_start_7, __s09_part_src_7.len);
             if __s09_part_idx_7 >= 0 {
                 part = str_slice(__s09_part_src_7, __s09_part_start_7, __s09_part_idx_7 as u64);
@@ -844,16 +1142,16 @@ fn classify_arg(arg: Str, state: &i64) -> Str {
             for __m3_part_idx in 0..len(__s09_part_parts_8) {
                 let part = __s09_part_parts_8[__m3_part_idx];
                 if (cpos > 1) {
-                    if (rsa_str_index_of(part, Str { ptr: STR_PTR("n") as u64, len: STR_LEN("n") }, 0) >= 0) {
+                    if rsa_str_contains(part, Str { ptr: STR_PTR("n") as u64, len: STR_LEN("n") }) {
                         *state = (*state | 1);
-                    } else if (rsa_str_index_of(part, Str { ptr: STR_PTR("c") as u64, len: STR_LEN("c") }, 0) >= 0) {
+                    } else if rsa_str_contains(part, Str { ptr: STR_PTR("c") as u64, len: STR_LEN("c") }) {
                         *state = (*state | 2);
-                    } else if (rsa_str_index_of(part, Str { ptr: STR_PTR("l") as u64, len: STR_LEN("l") }, 0) >= 0) {
+                    } else if rsa_str_contains(part, Str { ptr: STR_PTR("l") as u64, len: STR_LEN("l") }) {
                         *state = (*state | 4);
-                    } else if (rsa_str_index_of(part, Str { ptr: STR_PTR("i") as u64, len: STR_LEN("i") }, 0) >= 0) {
+                    } else if rsa_str_contains(part, Str { ptr: STR_PTR("i") as u64, len: STR_LEN("i") }) {
                         *state = (*state | 8);
-                    } else if (rsa_str_index_of(part, Str { ptr: STR_PTR("F") as u64, len: STR_LEN("F") }, 0) >= 0) {
-                    } else if (rsa_str_index_of(part, Str { ptr: STR_PTR("r") as u64, len: STR_LEN("r") }, 0) >= 0) {
+                    } else if rsa_str_contains(part, Str { ptr: STR_PTR("F") as u64, len: STR_LEN("F") }) {
+                    } else if rsa_str_contains(part, Str { ptr: STR_PTR("r") as u64, len: STR_LEN("r") }) {
                         *state = (*state | 16);
                     } else if (str_len(part) > 0) {
                         *state = (*state | 256);
@@ -869,7 +1167,7 @@ fn classify_arg(arg: Str, state: &i64) -> Str {
 }
 
 fn process_arg(arg: Str, state: &i64, pattern_box: &Vec<Str>, files: &Vec<Str>) -> i64 {
-    if (if (if ((*state & 64) == 0) { (str_len(arg) == 2) } else { false }) { (rsa_str_index_of(arg, Str { ptr: STR_PTR("--") as u64, len: STR_LEN("--") }, 0) >= 0) } else { false }) {
+    if (if (if ((*state & 64) == 0) { (str_len(arg) == 2) } else { false }) { rsa_str_contains(arg, Str { ptr: STR_PTR("--") as u64, len: STR_LEN("--") }) } else { false }) {
         *state = (*state | 64);
         return 0;
     };
@@ -890,7 +1188,7 @@ fn process_arg(arg: Str, state: &i64, pattern_box: &Vec<Str>, files: &Vec<Str>) 
 }
 
 fn scan_file(path: Str, pattern: Str, show_prefix: bool, show_numbers: bool, count_only: bool, list_only: bool, ignore_case: bool) -> i64 {
-    if (if (str_len(path) == 1) { (rsa_str_index_of(path, Str { ptr: STR_PTR("-") as u64, len: STR_LEN("-") }, 0) >= 0) } else { false }) {
+    if (if (str_len(path) == 1) { rsa_str_contains(path, Str { ptr: STR_PTR("-") as u64, len: STR_LEN("-") }) } else { false }) {
         let __s05_view_0 = format("{}", "(standard input)");
         return scan_result(rsa_stdin_read_to_string(), pattern, Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_0)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_0)) }, show_prefix, show_numbers, count_only, list_only, ignore_case);
     };

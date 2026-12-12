@@ -149,3 +149,12 @@ refreshed: 2026-12-12 16:33:27 CST on 25027, source dir /media/vdb/ruili/sagrep-
 - driver branch on sarust remote: rust2asm-stdin-i-49831 130554622230b52bf1720b925b965d02f0db3b15 (ls-remote verified); lib 546/546
 - current readings per RESULT-49831.md: match15 15/15 + recursive 9/9 + -i 13/15 (2 registered DIFF) + prefix 14/14 + --files 8/8 + stdin专项 18/18 vs base; 100MB plain output 2.638s (rg 0.215s, 12.3x), -i output 3.245s (rg 0.366s, 8.9x), stdin -i output 3.435s (rg 0.316s, 10.9x), stdin plain -c 1.624s (rg 0.166s, 9.8x), same-round min of 5 under load 9.8-11.7; still slower than rg
 - excluded as before: corpora, binaries, *.o, caches
+
+## refresh9 (muse 49885)
+refreshed: 2026-12-12 17:09:21 CST on 25027, source dir /media/vdb/ruili/sagrep-rsa
+- sagrep.rsa replaced (line_matches inlined): 858 lines, md5 48f639c7fffd52ae739ea2447e3a949a
+- sagrep.sla replaced with emitted SLA from rust2asm-memchr-49885 e98f08315813232cd4e831d7a7a11a6572bbf355 (memchr batch helper, hoisted inline split scan, lean contains): 1494 lines, md5 06d42c1f5e382a70ce78417641edcc9e
+- RESULT-49885.md added: 151 lines, md5 413319f71df16afcfc906b979ea60508 (memchr batch surface record)
+- driver branch on sarust remote: rust2asm-memchr-49885 e98f08315813232cd4e831d7a7a11a6572bbf355 (ls-remote verified); lib 547/547
+- current readings per RESULT-49885.md: match15 15/15 + recursive 9/9 + -i 13/15 (2 registered DIFF) + prefix 14/14 + --files 8/8 + stdin 18/18 vs base + edge 105/105 vs base; 100MB plain output 2.526s (rg 0.217s, 11.6x), -i output 3.025s (rg 0.366s, 8.3x), plain -c 1.219s (rg 0.165s, 7.4x), stdin plain output 2.387s (rg 0.216s, 11.0x), same-round min of 5 under load 12.1-11.1; still slower than rg
+- excluded as before: corpora, binaries, *.o, caches

@@ -142,11 +142,6 @@ fn usage() -> i32 {
     return 2;
 }
 
-fn line_matches(line: &str, pattern: &str, ignore_case: bool) -> bool {
-    // Non -i path only; -i goes through scan_folded below.
-    return line.contains(pattern);
-}
-
 // -i scan (muse 49416, single pass muse 49831): fold the whole
 // text once (pattern arrives already folded from main), then walk
 // the folded lines once, tracking the byte offset; a matching
@@ -239,7 +234,7 @@ fn scan(
     let mut out = std::io::BufWriter::new(std::io::stdout());
     for line in text.split("\n") {
         lineno = lineno + 1;
-        if line_matches(line, pattern, ignore_case) {
+        if line.contains(pattern) {
             hits = hits + 1;
             if !count_only && !list_only && !binary {
                 if show_prefix && show_numbers {
@@ -772,7 +767,7 @@ fn main() -> i32 {
     let list_only: bool = (state & 4) != 0;
     let ignore_case: bool = (state & 8) != 0;
     if ignore_case {
-        // Fold the pattern once; lines fold in line_matches. The
+        // Fold the pattern once; lines fold in scan_folded. The
         // format! copy keeps pattern_raw a raw String so the
         // &pattern_raw call sites below keep their Str-view form
         // (borrowing a folded Str value is still post-M4).

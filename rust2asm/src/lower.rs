@@ -754,7 +754,13 @@ const INDEX_OF_HELPER: &str = r#"fn rsa_str_index_of(s: Str, ndl: Str, from: u64
 /// `"{}:{}"` with an i64 is 8.46s/500k lines vs 0.89s with two
 /// strings), which is what made `-n`/prefix output ~29s/100MB
 /// even buffered. Non-plain specs and unprovable argument
-/// shapes fall back to the format! temp route. Deviations, named: only the
+/// shapes fall back to the format! temp route. A `writeln!`
+/// folds its newline into the last piece (`rsa_buf_write_ln`
+/// / `rsa_buf_write_i64_ln` / `rsa_buf_write_u64_ln`, muse
+/// 50061): one helper call per line instead of a separate
+/// newline append plus the empty sentinel append the hoist
+/// used to leave -- each extra call measured ~0.3-0.5s per
+/// 1.56M lines on the 100MB sagrep corpus. Deviations, named: only the
 /// stdout sink, only a `let mut` local in the same fn (no
 /// passing/returning/storing the writer in v1), no drop-flush
 /// (an explicit `.flush()` is required, unlike native
@@ -807,6 +813,36 @@ fn rsa_buf_write(buf: &Vec<u8>, pos: &i64, s: Str) {
     }
     *pos = (*pos) + s.len as i64;
 }
+fn rsa_buf_write_ln(buf: &Vec<u8>, pos: &i64, s: Str) {
+    if (*pos) + s.len as i64 + 1 > 8192 {
+        rsa_buf_flush(buf, pos);
+    };
+    if s.len + 1 > 8192 {
+        sa_io_write_all(sa_io_stdout(), s.ptr as ptr, s.len);
+        sa_io_write_all(sa_io_stdout(), STR_PTR("\n") as ptr, 1);
+        return;
+    };
+    let p: u64 = (*pos) as u64;
+    let q = &buf[0];
+    let bp = q as u64;
+    let words: u64 = s.len / 8;
+    let sw: &[u64] = __slice_view(s.ptr as ptr, words);
+    let dw: &[u64] = __slice_view((bp + p) as ptr, words);
+    let i: u64 = 0;
+    while i < words {
+        dw[i] = sw[i];
+        i = i + 1;
+    }
+    let view = __slice_view(s.ptr as ptr, s.len);
+    let dv = __slice_view((bp + p) as ptr, s.len + 1);
+    let j: u64 = words * 8;
+    while j < s.len {
+        dv[j] = view[j];
+        j = j + 1;
+    }
+    dv[s.len] = 10;
+    *pos = (*pos) + s.len as i64 + 1;
+}
 fn rsa_buf_push_byte(buf: &Vec<u8>, pos: &i64, b: u8) {
     if (*pos) >= 8192 {
         rsa_buf_flush(buf, pos);
@@ -827,6 +863,14 @@ fn rsa_buf_write_i64(buf: &Vec<u8>, pos: &i64, v: i64) {
     } else {
         rsa_buf_write_u64(buf, pos, v as u64);
     };
+}
+fn rsa_buf_write_u64_ln(buf: &Vec<u8>, pos: &i64, v: u64) {
+    rsa_buf_write_u64(buf, pos, v);
+    rsa_buf_push_byte(buf, pos, 10);
+}
+fn rsa_buf_write_i64_ln(buf: &Vec<u8>, pos: &i64, v: i64) {
+    rsa_buf_write_i64(buf, pos, v);
+    rsa_buf_push_byte(buf, pos, 10);
 }
 "#;
 
@@ -6822,7 +6866,19 @@ fn bufwriter_pieces(
         return None;
     }
     if name == "writeln" {
-        push(&mut out, "write_str", Expr::Str("\\n".to_string()));
+        // muse 50061: the newline folds into the last piece
+        // (writeln_str / writeln_int / writeln_uint) instead of
+        // a separate "\n" append call per line.
+        match out.last_mut() {
+            Some(Stmt::Expr(Expr::BuiltinPrint { name: last, .. })) => {
+                *last = match last.as_str() {
+                    "write_int" => "writeln_int".to_string(),
+                    "write_uint" => "writeln_uint".to_string(),
+                    _ => "writeln_str".to_string(),
+                };
+            }
+            _ => push(&mut out, "writeln_str", Expr::Str(String::new())),
+        }
     }
     Some(out)
 }
@@ -6944,15 +7000,28 @@ fn hoist_stmts(
                         for a in args.iter_mut() {
                             hoist_expr(a, Some(&mut sink), ret_is_str, cur, cx, kinds, tys, taken, next);
                         }
-                        if let Some(pieces) =
+                        if let Some(mut pieces) =
                             bufwriter_pieces(name.as_str(), args, kinds, tys, cur, cx)
                         {
-                            let writer = args[0].clone();
-                            sink.extend(pieces);
-                            *e = Expr::BuiltinPrint {
-                                name: "write_str".to_string(),
-                                args: vec![writer, Expr::Str(String::new())],
-                            };
+                            // muse 50061: the last piece IS the
+                            // statement; the old empty write_str
+                            // sentinel cost one rsa_buf_write call
+                            // per line (~0.44s/100MB measured).
+                            // Only a piece-less write! (empty
+                            // format) keeps the sentinel.
+                            match pieces.pop() {
+                                Some(Stmt::Expr(last)) => {
+                                    sink.extend(pieces);
+                                    *e = last;
+                                }
+                                _ => {
+                                    let writer = args[0].clone();
+                                    *e = Expr::BuiltinPrint {
+                                        name: "write_str".to_string(),
+                                        args: vec![writer, Expr::Str(String::new())],
+                                    };
+                                }
+                            }
                         } else {
                         let internal = if name.as_str() == "write" {
                             "write_str"
@@ -7388,6 +7457,14 @@ struct CellInfo {
 struct GuardInfo {
     name: String,
     index_expr: Expr,
+}
+
+/// muse 50061: a range index `&s[lo..hi]` lowers to the checked
+/// rsa_str_slice (bounds + char-boundary panic 32, muse 49831),
+/// so it needs no __ib_guard duplicate evaluation; a Vec range
+/// slice stays a loud lowering rejection, guard or not.
+fn is_range_slice_expr(e: &Expr) -> bool {
+    matches!(e, Expr::Index { idx, .. } if matches!(idx.as_ref(), Expr::Range(..)))
 }
 
 /// One live borrow binding.
@@ -8171,7 +8248,17 @@ impl<'a> BorrowPass<'a> {
                 // before any assignment to `*e` below, from the
                 // post-rewrite inner, so a cell nested in the index
                 // is shared, not remade.
-                let guard_opt = if !*mutable && matches!(inner.as_ref(), Expr::Index { .. }) {
+                // muse 50061: a range index `&s[lo..hi]` needs no
+                // guard -- it lowers to the checked rsa_str_slice
+                // (bounds + char-boundary panic 32, muse 49831),
+                // so the guard read only evaluated the same slice
+                // a second time (one extra call per -i output
+                // line in sagrep). A Vec range slice stays a loud
+                // lowering rejection, guard or not.
+                let guard_opt = if !*mutable
+                    && matches!(inner.as_ref(), Expr::Index { .. })
+                    && !is_range_slice_expr(inner)
+                {
                     Some(self.fresh_guard(inner))
                 } else {
                     None
@@ -10576,7 +10663,10 @@ impl<'a> BorrowPass<'a> {
                             // guard (SLA `&v[i]` reads 0 on OOB);
                             // the `&mut` cell read already traps.
                             let mut guard_opt = None;
-                            if !mutable && matches!(**inner, Expr::Index { .. }) {
+                            if !mutable
+                                && matches!(**inner, Expr::Index { .. })
+                                && !is_range_slice_expr(inner)
+                            {
                                 guard_opt = Some(self.fresh_guard(&**inner));
                             }
                             (place_opt, cell_opt, inner_cells, inner_guards, guard_opt)
@@ -10769,7 +10859,10 @@ impl<'a> BorrowPass<'a> {
                         // as a creation (the `&mut` cell read
                         // already traps, so it needs none).
                         let mut guard_opt = None;
-                        if !mutable && matches!(**inner, Expr::Index { .. }) {
+                        if !mutable
+                            && matches!(**inner, Expr::Index { .. })
+                            && !is_range_slice_expr(inner)
+                        {
                             guard_opt = Some(self.fresh_guard(&**inner));
                         }
                         (place_opt, cell_opt, inner_cells, inner_guards, guard_opt)
@@ -15103,7 +15196,14 @@ fn lower_expr_stmt(
         Expr::BuiltinPrint { name, args }
             if matches!(
                 name.as_str(),
-                "write" | "writeln" | "write_str" | "writeln_str" | "write_int" | "write_uint"
+                "write"
+                    | "writeln"
+                    | "write_str"
+                    | "writeln_str"
+                    | "write_int"
+                    | "write_uint"
+                    | "writeln_int"
+                    | "writeln_uint"
             ) =>
         {
             if matches!(name.as_str(), "write" | "writeln") {
@@ -15133,12 +15233,20 @@ fn lower_expr_stmt(
             };
             let buf = bufwriter_buf_name(&writer);
             let pos = bufwriter_pos_name(&writer);
-            if name == "write_int" || name == "write_uint" {
-                let cast = if name == "write_int" { "i64" } else { "u64" };
-                let helper = if name == "write_int" {
-                    "rsa_buf_write_i64"
+            if matches!(
+                name.as_str(),
+                "write_int" | "write_uint" | "writeln_int" | "writeln_uint"
+            ) {
+                let cast = if name.ends_with("int") && !name.ends_with("uint") {
+                    "i64"
                 } else {
-                    "rsa_buf_write_u64"
+                    "u64"
+                };
+                let helper = match name.as_str() {
+                    "write_int" => "rsa_buf_write_i64",
+                    "writeln_int" => "rsa_buf_write_i64_ln",
+                    "writeln_uint" => "rsa_buf_write_u64_ln",
+                    _ => "rsa_buf_write_u64",
                 };
                 let v = lower_expr(&args[1], in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
                 return Ok(format!(
@@ -15157,13 +15265,14 @@ fn lower_expr_stmt(
                 &args[1], kind, "write!/writeln!", in_main, fname, ret_ty, cur, locals,
                 local_strs, cx,
             )?;
-            let mut s = format!("{pad}rsa_buf_write(&{buf}, &{pos}, {view});\n");
-            if name == "writeln_str" {
-                s.push_str(&format!(
-                    "{pad}rsa_buf_write(&{buf}, &{pos}, Str {{ ptr: STR_PTR(\"\\n\") as u64, len: STR_LEN(\"\\n\") }});\n"
-                ));
-            }
-            Ok(s)
+            // muse 50061: writeln_str is one rsa_buf_write_ln
+            // call (value + newline), not value + "\n" appends.
+            let helper = if name == "writeln_str" {
+                "rsa_buf_write_ln"
+            } else {
+                "rsa_buf_write"
+            };
+            Ok(format!("{pad}{helper}(&{buf}, &{pos}, {view});\n"))
         }
         // Batch output (muse 49623): `out.flush()` as a statement
         // lowers to rsa_buf_flush of the synthetic bindings.
@@ -15915,8 +16024,14 @@ fn lower_for_split_terminator(
             "{pad}        let {hlast_n}: u64 = {pend_n} - {ndl_n}.len;\n"
         ));
         s.push_str(&format!("{pad}        let {hwi_n}: u64 = {pstart_n} / 8;\n"));
+        // muse 50061: bound the word scan to the part -- the
+        // candidate start must be <= hlast, so words starting
+        // past hlast cannot hit. Unbounded, a no-hit part
+        // rescanned to EOF (quadratic: 100MB no-match timed
+        // out at 180s); the byte loop below was already capped
+        // by hiend, so this changes no hit result.
         s.push_str(&format!(
-            "{pad}        while {hwi_n} < {words_n} && {hit_n} == 0 {{\n"
+            "{pad}        while {hwi_n} < {words_n} && {hwi_n} * 8 <= {hlast_n} && {hit_n} == 0 {{\n"
         ));
         s.push_str(&format!(
             "{pad}            let {hv_n} = {w_n}[{hwi_n}] ^ {nbcast_n};\n"
@@ -17659,7 +17774,8 @@ fn lower_builtin_print(
         "print" => Err(RsaError::lower(format!(
             "in fn '{fname}': `print!` is only supported as a statement in v1 (a `print!` in value position has no verified SLA form); use println!"
         ))),
-        "write" | "writeln" | "write_str" | "writeln_str" | "write_int" | "write_uint" => {
+        "write" | "writeln" | "write_str" | "writeln_str" | "write_int" | "write_uint"
+        | "writeln_int" | "writeln_uint" => {
             Err(RsaError::lower(format!(
                 "in fn '{fname}': `write!`/`writeln!` are only supported as statements in v1 (batch output, muse 49623)"
             )))
@@ -17777,11 +17893,14 @@ mod tests {
         let sla = emit(
             "use std::io::Write; fn main() -> i32 { let mut out = std::io::BufWriter::new(std::io::stdout()); let s: String = format!(\"x\"); writeln!(out, \"{}\", s); out.flush(); return 0; }",
         );
-        // Direct view append of the Str local, no format! copy of it.
+        // Direct view append of the Str local, no format! copy of
+        // it; the writeln newline folds into the same call
+        // (muse 50061), with no empty sentinel append.
         assert!(
-            sla.contains("rsa_buf_write(&__bw_out_buf, &__bw_out_pos, s);"),
+            sla.contains("rsa_buf_write_ln(&__bw_out_buf, &__bw_out_pos, s);"),
             "{sla}"
         );
+        assert!(!sla.contains("STR_PTR(\"\")"), "{sla}");
     }
 
     #[test]
@@ -17792,10 +17911,47 @@ mod tests {
             "use std::io::Write; fn main() -> i32 { let mut out = std::io::BufWriter::new(std::io::stdout()); writeln!(out, \"n={}\", 42); out.flush(); return 0; }",
         );
         assert!(
-            sla.contains("rsa_buf_write_i64(&__bw_out_buf, &__bw_out_pos, (42) as i64);"),
+            sla.contains("rsa_buf_write_i64_ln(&__bw_out_buf, &__bw_out_pos, (42) as i64);"),
             "{sla}"
         );
         assert!(!sla.contains("format(\"n={}\""), "{sla}");
+    }
+
+    #[test]
+    fn emits_bufwriter_writeln_folds_newline_50061() {
+        // muse 50061: writeln! pieces fold the newline into the
+        // last piece and leave no empty sentinel append; write!
+        // keeps plain appends.
+        let sla = emit(
+            "use std::io::Write; fn main() -> i32 { let mut out = std::io::BufWriter::new(std::io::stdout()); let s: String = format!(\"x\"); writeln!(out, \"{}:{}\", 7, s); write!(out, \"{}\", s); writeln!(out); out.flush(); return 0; }",
+        );
+        assert!(
+            sla.contains("rsa_buf_write_i64(&__bw_out_buf, &__bw_out_pos, (7) as i64);"),
+            "{sla}"
+        );
+        assert!(
+            sla.contains("rsa_buf_write_ln(&__bw_out_buf, &__bw_out_pos, s);"),
+            "{sla}"
+        );
+        assert!(
+            sla.contains("rsa_buf_write(&__bw_out_buf, &__bw_out_pos, s);"),
+            "{sla}"
+        );
+        // Only writeln!(out) itself appends an empty ln piece.
+        assert_eq!(sla.matches("STR_PTR(\"\")").count(), 1, "{sla}");
+        assert!(sla.contains("fn rsa_buf_write_ln(buf: &Vec<u8>, pos: &i64, s: Str)"), "{sla}");
+    }
+
+    #[test]
+    fn range_slice_borrow_has_no_guard_50061() {
+        // muse 50061: `&s[lo..hi]` lowers to the checked
+        // rsa_str_slice, so no __ib_guard duplicate evaluation;
+        // a plain index borrow keeps its guard (above).
+        let sla = emit(
+            "fn main() -> i32 { let s = format!(\"hello\"); let r = &s[1..3]; println!(\"{}\", r); return 0; }",
+        );
+        assert!(sla.contains("rsa_str_slice("), "{sla}");
+        assert!(!sla.contains("__ib_guard"), "{sla}");
     }
 
     #[test]

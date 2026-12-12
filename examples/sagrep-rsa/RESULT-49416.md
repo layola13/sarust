@@ -38,7 +38,7 @@ host-authority 门控立段完成；sagrep `-i` ASCII 折叠路开段完成。
   - 基线库（sha256 f33cefdd…）missing 臂 4 项 FAIL：
     entries/json/std 委托无 policy 均 status 0 列出条目，
     不存在目录 status 3 —— 洞复现。
-  - 门控库（sha256 4b25cf77…）29 PASS / 0 FAIL：missing/denied/
+  - 门控库（sha256 4b25cf77…）30 PASS / 0 FAIL：missing/denied/
     scoped（write-only allow-list）三臂 entries+json+委托全拒
     10 且 out 句柄清零；read-only/managed-all/trusted 三臂可列
     （entries 计数 2、json 非空）；不存在目录 allow 臂仍

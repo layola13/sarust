@@ -131,3 +131,12 @@ refreshed: 2026-12-12 14:49:59 CST on 25027, source dir /media/vdb/ruili/sagrep-
 - driver branch on sarust remote: rust2asm-batch-output-49623 3059626728a96b40d5600cf346a4481924473e5e (ls-remote verified); lib 543/543
 - current readings per RESULT-49623.md: match15 15/15 + recursive 9/9 + -i 13/15 (2 registered DIFF) + prefix 14/14 + --files 8/8 + nonexistent rc2; 100MB plain output 3.903s (rg 0.220s, 17.7x), -i output 6.139s (rg 0.368s, 16.7x), plain -n 3.782s (rg 0.368s, 10.3x); still slower than rg
 - excluded as before: corpora, binaries, *.o, caches
+
+## refresh7 (muse 49710)
+refreshed: 2026-12-12 15:50:45 CST on 25027, source dir /media/vdb/ruili/sagrep-rsa
+- sagrep.rsa unchanged (scan-kernel work is frontend-only): 883 lines, md5 4a060abee6306ae481512cb081382e00
+- sagrep.sla replaced with emitted SLA from rust2asm-scan-49710 425b314174a7aaa6809f0bea58d02e4a3cf12989 (SWAR index_of, zero-copy fs read, SWAR ascii fold, streaming for-split, word-copy BufWriter append): 1183 lines, md5 5cf65a4c61df005c60f09debcbd05585
+- RESULT-49710.md added: 138 lines, md5 f1f7b7944e6793e0d24b5c9bc5d68bf6 (scan-kernel record: 32MB stage decomposition, four frontend lowering reroutes, no subset change)
+- driver branch on sarust remote: rust2asm-scan-49710 425b314174a7aaa6809f0bea58d02e4a3cf12989 (ls-remote verified); lib 544/544
+- current readings per RESULT-49710.md: match15 15/15 + recursive 9/9 + -i 13/15 (2 registered DIFF) + prefix 14/14 + --files 8/8; 100MB plain output 2.639s (rg 0.215s, 12.3x), -i output 3.428s (rg 0.366s, 9.4x), plain -n 3.025s (rg 0.317s, 9.5x), same-round min of 5 under load 7.3-8.5; still slower than rg
+- excluded as before: corpora, binaries, *.o, caches

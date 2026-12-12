@@ -135,13 +135,11 @@ fn rsa_fs_read_to_string(path: Str) -> Result<Str, i32> {
             let owner = FsReadBuffer { raw: b.raw };
             let view = sla_fs_read_buffer_data(&owner);
             let n = sla_fs_read_buffer_len(b.raw);
-            let bytes: Vec<u8> = Vec::new();
-            let i: u64 = 0;
-            while i < n {
-                bytes.push(view[i]);
-                i = i + 1;
-            }
-            return Ok(str_from_bytes_v(bytes));
+            if n == 0 {
+                return Ok(Str { ptr: 0, len: 0 });
+            };
+            let q = &view[0];
+            return Ok(Str { ptr: q as u64, len: n });
         },
         Err(e) => {
             return Err(e);
@@ -233,19 +231,32 @@ fn rsa_stdin_read_to_string() -> Result<Str, i32> {
 }
 
 fn rsa_str_ascii_lower(s: Str) -> Str {
-    let bytes: Vec<u8> = Vec::new();
-    let view = __slice_view(s.ptr as ptr, s.len);
+    if s.len == 0 {
+        return Str { ptr: 0, len: 0 };
+    };
+    let out = str_from_bytes(s.ptr, s.len);
+    let ones: u64 = 72340172838076673;
+    let hi: u64 = ones * 128;
+    let words: u64 = out.len / 8;
+    let w: &[u64] = __slice_view(out.ptr as ptr, words);
     let i: u64 = 0;
-    while i < s.len {
-        let b = view[i];
-        if b >= 65 && b <= 90 {
-            bytes.push(b + 32);
-        } else {
-            bytes.push(b);
-        };
+    while i < words {
+        let x = w[i];
+        let t = x & (ones * 127);
+        let m = ((t + ones * 63) & (0 - (t + ones * 37) - 1) & hi & (0 - x - 1)) >> 2;
+        w[i] = x + m;
         i = i + 1;
     }
-    return str_from_bytes_v(bytes);
+    let view = __slice_view(out.ptr as ptr, out.len);
+    let j: u64 = words * 8;
+    while j < out.len {
+        let b = view[j];
+        if b >= 65 && b <= 90 {
+            view[j] = b + 32;
+        };
+        j = j + 1;
+    }
+    return out;
 }
 
 fn rsa_str_index_of(s: Str, ndl: Str, from: u64) -> i64 {
@@ -262,7 +273,53 @@ fn rsa_str_index_of(s: Str, ndl: Str, from: u64) -> i64 {
     let nview = __slice_view(ndl.ptr as ptr, ndl.len);
     let first = nview[0];
     let last: u64 = s.len - ndl.len;
-    let i: u64 = from;
+    if from > last {
+        return -1 as i64;
+    };
+    let ones: u64 = 72340172838076673;
+    let hi: u64 = ones * 128;
+    let bcast: u64 = (first as u64) * ones;
+    let words: u64 = s.len / 8;
+    let w: &[u64] = __slice_view(s.ptr as ptr, words);
+    let wi: u64 = from / 8;
+    let wlast: u64 = last / 8;
+    while wi < words && wi <= wlast {
+        let v = w[wi] ^ bcast;
+        let m = (v - ones) & (0 - v - 1) & hi;
+        if m != 0 {
+            let i: u64 = wi * 8;
+            if i < from {
+                i = from;
+            };
+            let end: u64 = wi * 8 + 8;
+            if end > last + 1 {
+                end = last + 1;
+            };
+            while i < end {
+                if view[i] == first {
+                    let j: u64 = 1;
+                    let ok: bool = true;
+                    while j < ndl.len {
+                        if view[i + j] != nview[j] {
+                            ok = false;
+                            j = ndl.len;
+                        } else {
+                            j = j + 1;
+                        };
+                    }
+                    if ok {
+                        return i as i64;
+                    };
+                };
+                i = i + 1;
+            }
+        };
+        wi = wi + 1;
+    }
+    let i: u64 = words * 8;
+    if i < from {
+        i = from;
+    };
     while i <= last {
         if view[i] == first {
             let j: u64 = 1;
@@ -309,13 +366,25 @@ fn rsa_buf_write(buf: &Vec<u8>, pos: &i64, s: Str) {
         sa_io_write_all(sa_io_stdout(), s.ptr as ptr, s.len);
         return;
     };
-    let view = __slice_view(s.ptr as ptr, s.len);
+    let p: u64 = (*pos) as u64;
+    let q = &buf[0];
+    let bp = q as u64;
+    let words: u64 = s.len / 8;
+    let sw: &[u64] = __slice_view(s.ptr as ptr, words);
+    let dw: &[u64] = __slice_view((bp + p) as ptr, words);
     let i: u64 = 0;
-    while i < s.len {
-        buf[(*pos) as u64] = view[i];
-        *pos = (*pos) + 1;
+    while i < words {
+        dw[i] = sw[i];
         i = i + 1;
     }
+    let view = __slice_view(s.ptr as ptr, s.len);
+    let dv = __slice_view((bp + p) as ptr, s.len);
+    let j: u64 = words * 8;
+    while j < s.len {
+        dv[j] = view[j];
+        j = j + 1;
+    }
+    *pos = (*pos) + s.len as i64;
 }
 fn rsa_buf_push_byte(buf: &Vec<u8>, pos: &i64, b: u8) {
     if (*pos) >= 8192 {
@@ -406,9 +475,19 @@ fn is_hidden_name(name: Str) -> bool {
     let first: bool = true;
     let hidden: bool = false;
     let parts: i64 = 0;
-    let __s09_part_parts: Vec<Str> = rsa_str_split_collect(name, Str { ptr: STR_PTR(".") as u64, len: STR_LEN(".") });
-    for __m3_part_idx in 0..len(__s09_part_parts) {
-        let part = __s09_part_parts[__m3_part_idx];
+    let __s09_part_src: Str = Str { ptr: (name).ptr, len: (name).len };
+    let __s09_part_sep: Str = Str { ptr: STR_PTR(".") as u64, len: STR_LEN(".") };
+    let __s09_part_start: u64 = 0;
+    let __s09_part_done: u64 = 0;
+    while __s09_part_done == 0 {
+        let __s09_part_idx = rsa_str_index_of(__s09_part_src, __s09_part_sep, __s09_part_start);
+        let part: Str = str_slice(__s09_part_src, __s09_part_start, __s09_part_src.len);
+        if __s09_part_idx >= 0 {
+            part = str_slice(__s09_part_src, __s09_part_start, __s09_part_idx as u64);
+            __s09_part_start = __s09_part_idx as u64 + __s09_part_sep.len;
+        } else {
+            __s09_part_done = 1;
+        };
         parts = (parts + 1);
         if first {
             first = false;
@@ -424,9 +503,19 @@ fn collapse_last_slash_run(path: Str) -> Str {
     let total: i64 = 0;
     let empty_run: i64 = 0;
     let run_before_last: i64 = 0;
-    let __s09_part_parts: Vec<Str> = rsa_str_split_collect(path, Str { ptr: STR_PTR("/") as u64, len: STR_LEN("/") });
-    for __m3_part_idx in 0..len(__s09_part_parts) {
-        let part = __s09_part_parts[__m3_part_idx];
+    let __s09_part_src_2: Str = Str { ptr: (path).ptr, len: (path).len };
+    let __s09_part_sep_2: Str = Str { ptr: STR_PTR("/") as u64, len: STR_LEN("/") };
+    let __s09_part_start_2: u64 = 0;
+    let __s09_part_done_2: u64 = 0;
+    while __s09_part_done_2 == 0 {
+        let __s09_part_idx_2 = rsa_str_index_of(__s09_part_src_2, __s09_part_sep_2, __s09_part_start_2);
+        let part: Str = str_slice(__s09_part_src_2, __s09_part_start_2, __s09_part_src_2.len);
+        if __s09_part_idx_2 >= 0 {
+            part = str_slice(__s09_part_src_2, __s09_part_start_2, __s09_part_idx_2 as u64);
+            __s09_part_start_2 = __s09_part_idx_2 as u64 + __s09_part_sep_2.len;
+        } else {
+            __s09_part_done_2 = 1;
+        };
         total = (total + 1);
         if (str_len(part) == 0) {
             empty_run = (((empty_run + 1) << 32) >> 32);
@@ -437,9 +526,19 @@ fn collapse_last_slash_run(path: Str) -> Str {
     }
     let out = format("{}", "");
     let idx: i64 = 0;
-    let __s09_seg_parts: Vec<Str> = rsa_str_split_collect(path, Str { ptr: STR_PTR("/") as u64, len: STR_LEN("/") });
-    for __m3_seg_idx in 0..len(__s09_seg_parts) {
-        let seg = __s09_seg_parts[__m3_seg_idx];
+    let __s09_seg_src_3: Str = Str { ptr: (path).ptr, len: (path).len };
+    let __s09_seg_sep_3: Str = Str { ptr: STR_PTR("/") as u64, len: STR_LEN("/") };
+    let __s09_seg_start_3: u64 = 0;
+    let __s09_seg_done_3: u64 = 0;
+    while __s09_seg_done_3 == 0 {
+        let __s09_seg_idx_3 = rsa_str_index_of(__s09_seg_src_3, __s09_seg_sep_3, __s09_seg_start_3);
+        let seg: Str = str_slice(__s09_seg_src_3, __s09_seg_start_3, __s09_seg_src_3.len);
+        if __s09_seg_idx_3 >= 0 {
+            seg = str_slice(__s09_seg_src_3, __s09_seg_start_3, __s09_seg_idx_3 as u64);
+            __s09_seg_start_3 = __s09_seg_idx_3 as u64 + __s09_seg_sep_3.len;
+        } else {
+            __s09_seg_done_3 = 1;
+        };
         let skip: bool = (if (if (str_len(seg) == 0) { (idx >= ((total - 1) - run_before_last)) } else { false }) { (idx < (total - 1)) } else { false });
         if (idx == 0) {
             out = format("{}{}", out, seg);
@@ -459,9 +558,19 @@ fn maybe_strip_dot(path: Str, strip: bool) -> Str {
         let out = format("{}", "");
         let idx: i64 = 0;
         let stripped: bool = false;
-        let __s09_part_parts: Vec<Str> = rsa_str_split_collect_multi(collapsed, Str { ptr: STR_PTR("./") as u64, len: STR_LEN("./") });
-        for __m3_part_idx in 0..len(__s09_part_parts) {
-            let part = __s09_part_parts[__m3_part_idx];
+        let __s09_part_src_4: Str = Str { ptr: (collapsed).ptr, len: (collapsed).len };
+        let __s09_part_sep_4: Str = Str { ptr: STR_PTR("./") as u64, len: STR_LEN("./") };
+        let __s09_part_start_4: u64 = 0;
+        let __s09_part_done_4: u64 = 0;
+        while __s09_part_done_4 == 0 {
+            let __s09_part_idx_4 = rsa_str_index_of(__s09_part_src_4, __s09_part_sep_4, __s09_part_start_4);
+            let part: Str = str_slice(__s09_part_src_4, __s09_part_start_4, __s09_part_src_4.len);
+            if __s09_part_idx_4 >= 0 {
+                part = str_slice(__s09_part_src_4, __s09_part_start_4, __s09_part_idx_4 as u64);
+                __s09_part_start_4 = __s09_part_idx_4 as u64 + __s09_part_sep_4.len;
+            } else {
+                __s09_part_done_4 = 1;
+            };
             if (idx == 0) {
                 if (str_len(part) == 0) {
                     stripped = true;
@@ -505,9 +614,19 @@ fn scan_folded(text: Str, pattern: Str, name: Str, show_prefix: bool, show_numbe
     let folded = rsa_str_ascii_lower(text);
     let hit_lines: Vec<i64> = Vec::new();
     let lineno: i64 = 0;
-    let __s09_fline_parts: Vec<Str> = rsa_str_split_collect(folded, str_from_rune(10));
-    for __m3_fline_idx in 0..len(__s09_fline_parts) {
-        let fline = __s09_fline_parts[__m3_fline_idx];
+    let __s09_fline_src_5: Str = Str { ptr: (folded).ptr, len: (folded).len };
+    let __s09_fline_sep_5: Str = str_from_rune(10);
+    let __s09_fline_start_5: u64 = 0;
+    let __s09_fline_done_5: u64 = 0;
+    while __s09_fline_done_5 == 0 {
+        let __s09_fline_idx_5 = rsa_str_index_of(__s09_fline_src_5, __s09_fline_sep_5, __s09_fline_start_5);
+        let fline: Str = str_slice(__s09_fline_src_5, __s09_fline_start_5, __s09_fline_src_5.len);
+        if __s09_fline_idx_5 >= 0 {
+            fline = str_slice(__s09_fline_src_5, __s09_fline_start_5, __s09_fline_idx_5 as u64);
+            __s09_fline_start_5 = __s09_fline_idx_5 as u64 + __s09_fline_sep_5.len;
+        } else {
+            __s09_fline_done_5 = 1;
+        };
         lineno = (lineno + 1);
         if (rsa_str_index_of(fline, pattern, 0) >= 0) {
             hit_lines.push(lineno);
@@ -543,9 +662,19 @@ fn scan_folded(text: Str, pattern: Str, name: Str, show_prefix: bool, show_numbe
     let ln2: i64 = 0;
     let __bw_out_buf: Vec<u8> = rsa_buf_new();
     let __bw_out_pos: i64 = 0;
-    let __s09_oline_parts: Vec<Str> = rsa_str_split_collect(text, str_from_rune(10));
-    for __m3_oline_idx in 0..len(__s09_oline_parts) {
-        let oline = __s09_oline_parts[__m3_oline_idx];
+    let __s09_oline_src_6: Str = Str { ptr: (text).ptr, len: (text).len };
+    let __s09_oline_sep_6: Str = str_from_rune(10);
+    let __s09_oline_start_6: u64 = 0;
+    let __s09_oline_done_6: u64 = 0;
+    while __s09_oline_done_6 == 0 {
+        let __s09_oline_idx_6 = rsa_str_index_of(__s09_oline_src_6, __s09_oline_sep_6, __s09_oline_start_6);
+        let oline: Str = str_slice(__s09_oline_src_6, __s09_oline_start_6, __s09_oline_src_6.len);
+        if __s09_oline_idx_6 >= 0 {
+            oline = str_slice(__s09_oline_src_6, __s09_oline_start_6, __s09_oline_idx_6 as u64);
+            __s09_oline_start_6 = __s09_oline_idx_6 as u64 + __s09_oline_sep_6.len;
+        } else {
+            __s09_oline_done_6 = 1;
+        };
         ln2 = (ln2 + 1);
         if (ln2 == next_hit) {
             if (if show_prefix { show_numbers } else { false }) {
@@ -589,9 +718,19 @@ fn scan(text: Str, pattern: Str, name: Str, show_prefix: bool, show_numbers: boo
     let lineno: i64 = 0;
     let __bw_out_buf: Vec<u8> = rsa_buf_new();
     let __bw_out_pos: i64 = 0;
-    let __s09_line_parts: Vec<Str> = rsa_str_split_collect(text, str_from_rune(10));
-    for __m3_line_idx in 0..len(__s09_line_parts) {
-        let line = __s09_line_parts[__m3_line_idx];
+    let __s09_line_src_7: Str = Str { ptr: (text).ptr, len: (text).len };
+    let __s09_line_sep_7: Str = str_from_rune(10);
+    let __s09_line_start_7: u64 = 0;
+    let __s09_line_done_7: u64 = 0;
+    while __s09_line_done_7 == 0 {
+        let __s09_line_idx_7 = rsa_str_index_of(__s09_line_src_7, __s09_line_sep_7, __s09_line_start_7);
+        let line: Str = str_slice(__s09_line_src_7, __s09_line_start_7, __s09_line_src_7.len);
+        if __s09_line_idx_7 >= 0 {
+            line = str_slice(__s09_line_src_7, __s09_line_start_7, __s09_line_idx_7 as u64);
+            __s09_line_start_7 = __s09_line_idx_7 as u64 + __s09_line_sep_7.len;
+        } else {
+            __s09_line_done_7 = 1;
+        };
         lineno = (lineno + 1);
         if line_matches(line, pattern, ignore_case) {
             hits = (hits + 1);
@@ -666,9 +805,19 @@ fn classify_arg(arg: Str, state: &i64) -> Str {
     if (if (if ((*state & 64) == 0) { (str_len(arg) >= 2) } else { false }) { (rsa_str_index_of(arg, Str { ptr: STR_PTR("-") as u64, len: STR_LEN("-") }, 0) >= 0) } else { false }) {
         let starts_dash: bool = false;
         let seen_part: bool = false;
-        let __s09_part_parts: Vec<Str> = rsa_str_split_collect(arg, Str { ptr: STR_PTR("-") as u64, len: STR_LEN("-") });
-        for __m3_part_idx in 0..len(__s09_part_parts) {
-            let part = __s09_part_parts[__m3_part_idx];
+        let __s09_part_src_8: Str = Str { ptr: (arg).ptr, len: (arg).len };
+        let __s09_part_sep_8: Str = Str { ptr: STR_PTR("-") as u64, len: STR_LEN("-") };
+        let __s09_part_start_8: u64 = 0;
+        let __s09_part_done_8: u64 = 0;
+        while __s09_part_done_8 == 0 {
+            let __s09_part_idx_8 = rsa_str_index_of(__s09_part_src_8, __s09_part_sep_8, __s09_part_start_8);
+            let part: Str = str_slice(__s09_part_src_8, __s09_part_start_8, __s09_part_src_8.len);
+            if __s09_part_idx_8 >= 0 {
+                part = str_slice(__s09_part_src_8, __s09_part_start_8, __s09_part_idx_8 as u64);
+                __s09_part_start_8 = __s09_part_idx_8 as u64 + __s09_part_sep_8.len;
+            } else {
+                __s09_part_done_8 = 1;
+            };
             if (!seen_part) {
                 seen_part = true;
                 if (str_len(part) == 0) {
@@ -678,9 +827,9 @@ fn classify_arg(arg: Str, state: &i64) -> Str {
         }
         if starts_dash {
             let cpos: i64 = 0;
-            let __s09_part_parts: Vec<Str> = rsa_str_split_collect_empty(arg);
-            for __m3_part_idx in 0..len(__s09_part_parts) {
-                let part = __s09_part_parts[__m3_part_idx];
+            let __s09_part_parts_9: Vec<Str> = rsa_str_split_collect_empty(arg);
+            for __m3_part_idx in 0..len(__s09_part_parts_9) {
+                let part = __s09_part_parts_9[__m3_part_idx];
                 if (cpos > 1) {
                     if (rsa_str_index_of(part, Str { ptr: STR_PTR("n") as u64, len: STR_LEN("n") }, 0) >= 0) {
                         *state = (*state | 1);

@@ -1,0 +1,15 @@
+fn scan(text: String, pattern: &str) -> i64 {
+    let mut hits: i64 = 0;
+    for line in text.split("\n") {
+        if line.contains(pattern) {
+            hits = hits + 1;
+            println!("{}", line);
+        }
+    }
+    return hits;
+}
+fn main() -> i32 {
+    let n = scan(format!("{}", "a needle\nb\nlast needle\n"), "needle");
+    println!("hits={}", n);
+    return 0;
+}

@@ -1,0 +1,18 @@
+@import "sla_std/wrap/env.sla"
+@import "sla_std/str.sla"
+@import "sa_std/string.sa"
+fn main() -> i32 {
+    let buf = sla_env_args_json();
+    let n = sla_env_buffer_len(buf);
+    let owner = EnvBuffer { raw: buf };
+    let view = sla_env_buffer_data(&owner);
+    let bytes: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < n {
+        bytes.push(view[i]);
+        i = i + 1;
+    }
+    let s = str_from_bytes_v(bytes);
+    str_println(s);
+    return 0;
+}

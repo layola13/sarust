@@ -1,0 +1,573 @@
+@import "sa_std/env.sai"
+@import "sa_std/io.sai"
+@import "sa_std/string.sa"
+@import "sa_std/string/string/string.sai"
+@import "sa_std/io/io.sai"
+@import "sa_std/fmt/fmt.sai"
+@import "sa_std/string.sa"
+@import "sa_std/string/string/string.sai"
+@import "sa_std/io/io.sai"
+@import "sa_std/fmt/fmt.sai"
+@import "sa_std/string.sa"
+@import "sa_std/string/string/string.sai"
+@import "sa_std/io/io.sai"
+@import "sa_std/fmt/fmt.sai"
+@import "sa_std/string.sa"
+@import "sa_std/string/string/string.sai"
+@import "sa_std/io/io.sai"
+@import "sa_std/fmt/fmt.sai"
+@import "sa_std/string.sa"
+@import "sa_std/io/print.sai"
+@import "sa_std/fmt.sai"
+@import "sa_std/string.sa"
+@import "sa_std/string_format.sa"
+@import "sa_std/io/print.sai"
+@import "sa_std/fmt.sai"
+
+[MACRO] SLA_ARRAY_FILL_U8 %array_ptr, %value, %length
+    call @sa_mem_set(&%array_ptr, %value, %length)
+[END_MACRO]
+@import "sa_std/core/result.sa"
+@import "sa_std/vec.sa"
+@import "sa_std/ffi.sa"
+@const SLA_FNPTR_VT_sla_env_buffer_len = vtable { call = @sla__sla_env_buffer_len }
+@const SLA_FNPTR_VT_sla_io_stdin = vtable { call = @sla__sla_io_stdin }
+@const SLA_FNPTR_VT_sla_std_println = vtable { call = @sla__sla_std_println }
+@const SLA_FNPTR_VT_sla_io_read = vtable { call = @sla__sla_io_read }
+@const SLA_FNPTR_VT_sla_io_buffer_len = vtable { call = @sla__sla_io_buffer_len }
+@const SLA_FNPTR_VT_str_len = vtable { call = @sla__str_len }
+@const SLA_FNPTR_VT_str_from_bytes = vtable { call = @sla__str_from_bytes }
+@const SLA_FNPTR_VT_str_from_bytes_v = vtable { call = @sla__str_from_bytes_v }
+@const SLA_FNPTR_VT_str_print = vtable { call = @sla__str_print }
+@const SLA_FNPTR_VT_str_println = vtable { call = @sla__str_println }
+@const SLA_FNPTR_VT_rsa_stdin_read_all = vtable { call = @sla__rsa_stdin_read_all }
+@const SLA_FNPTR_VT_main = vtable { call = @main }
+@sla__sla_env_buffer_len(buffer: u64) -> u64:
+L_ENTRY:
+    tmp_0 = call @sa_env_buffer_len(buffer)
+    !buffer
+    return tmp_0
+
+@sla__sla_io_stdin() -> u64:
+L_ENTRY:
+    tmp_1 = call @sa_io_stdin()
+    return tmp_1
+
+@sla__sla_std_println(msg: ptr, len: u64) -> ptr:
+L_ENTRY:
+    tmp_2 = call @sa_std_println(&msg, len)
+    tmp_4 = load tmp_2+0 as i32
+    tmp_5 = eq tmp_4, 0
+    br tmp_5 -> L_FALLIBLE_OK_0, L_FALLIBLE_ERR_1
+
+L_FALLIBLE_OK_0:
+    tmp_6 = load tmp_2+4 as i32
+    EXPAND RESULT_NEW_OK tmp_3, tmp_6
+    !tmp_4
+    !tmp_6
+    jmp L_FALLIBLE_END_2
+
+L_FALLIBLE_ERR_1:
+    EXPAND RESULT_NEW_ERR tmp_3, tmp_4
+    !tmp_4
+    jmp L_FALLIBLE_END_2
+
+L_FALLIBLE_END_2:
+    !tmp_5
+    !tmp_2
+    !msg
+    !len
+    return tmp_3
+
+@sla__sla_io_read(handle: u64, &buf: ptr, cap: u64, &out_read: ptr) -> i32:
+L_ENTRY:
+    tmp_7 = call @sa_io_read(handle, &buf, cap, &out_read)
+    !handle
+    !buf
+    !cap
+    !out_read
+    return tmp_7
+
+@sla__sla_io_buffer_len(buffer: u64) -> u64:
+L_ENTRY:
+    tmp_8 = call @sa_io_buffer_len(buffer)
+    !buffer
+    return tmp_8
+
+@sla__str_len(^s: ptr) -> u64:
+L_ENTRY:
+    tmp_9 = load s+8 as u64
+    !s
+    return tmp_9
+
+@sla__str_from_bytes(p: u64, n: u64) -> ptr:
+L_ENTRY:
+    tmp_10 = add p, 0
+    tmp_11 = tmp_10 as ptr
+    tmp_12 = call @sa_string_from_bytes(tmp_11, n)
+    !tmp_11
+    h = tmp_12
+    tmp_13 = call @sa_fmt_buffer_data(h)
+    d = tmp_13
+    tmp_14 = call @sa_fmt_buffer_len(h)
+    l = tmp_14
+    tmp_15 = alloc 16
+    tmp_16 = ptr_add d, 0
+    tmp_17 = tmp_16 as u64
+    store tmp_15+0, tmp_17 as u64
+    !tmp_17
+    store tmp_15+8, l as u64
+    !h
+    !d
+    !l
+    !p
+    !n
+    return tmp_15
+
+@sla__str_from_bytes_v(^v: ptr) -> ptr:
+L_ENTRY:
+    EXPAND VEC_LEN tmp_18, v
+    tmp_19 = 0
+    tmp_20 = eq tmp_18, tmp_19
+    !tmp_18
+    !tmp_19
+    br tmp_20 -> L_THEN_3, L_ELSE_4
+
+L_THEN_3:
+    !tmp_20
+    tmp_21 = alloc 16
+    tmp_22 = 0
+    store tmp_21+0, tmp_22 as u64
+    !tmp_22
+    tmp_23 = 0
+    store tmp_21+8, tmp_23 as u64
+    !tmp_23
+    EXPAND VEC_FREE v
+    return tmp_21
+L_ELSE_4:
+    !tmp_20
+    jmp L_MERGE_5
+
+L_MERGE_5:
+    tmp_25 = load v+0 as ptr
+    tmp_26 = 0
+    tmp_27 = mul tmp_26, 1
+    tmp_28 = ptr_add tmp_25, tmp_27
+    !tmp_27
+    !tmp_26
+    q = tmp_28
+    tmp_29 = ptr_add q, 0
+    tmp_30 = tmp_29 as u64
+    bp = add tmp_30, 0
+    !tmp_30
+    EXPAND VEC_LEN tmp_31, v
+    tmp_32 = tmp_31 as u64
+    tmp_33 = call @sla__str_from_bytes(bp, tmp_32)
+    !tmp_32
+    !q
+    !tmp_25
+    !bp
+    EXPAND VEC_FREE v
+    return tmp_33
+
+@sla__str_print(^s: ptr):
+L_ENTRY:
+    tmp_34 = load s+0 as u64
+    tmp_35 = tmp_34 as ptr
+    p = add tmp_35, 0
+    !tmp_35
+    tmp_36 = load s+8 as u64
+    call @sa_print_bytes(&p, tmp_36)
+    !tmp_36
+    !p
+    !s
+    return
+
+@sla__str_println(^s: ptr):
+L_ENTRY:
+    tmp_37 = alloc 16
+    tmp_38 = load s+0 as u64
+    store tmp_37+0, tmp_38 as u64
+    !tmp_38
+    tmp_39 = load s+8 as u64
+    store tmp_37+8, tmp_39 as u64
+    !tmp_39
+    call @sla__str_print(^tmp_37)
+    tmp_40 = alloc 16
+    @const SLA_STR_0 = utf8:"\n\0"
+    tmp_43 = 1
+    tmp_42 = stack_alloc Slice_SIZE
+    EXPAND SLICE_NEW tmp_42, &SLA_STR_0, tmp_43
+    !tmp_43
+    EXPAND STR_PTR tmp_41, tmp_42
+    tmp_44 = tmp_41 as u64
+    store tmp_40+0, tmp_44 as u64
+    !tmp_44
+    @const SLA_STR_1 = utf8:"\n\0"
+    tmp_47 = 1
+    tmp_46 = stack_alloc Slice_SIZE
+    EXPAND SLICE_NEW tmp_46, &SLA_STR_1, tmp_47
+    !tmp_47
+    EXPAND STR_LEN tmp_45, tmp_46
+    store tmp_40+8, tmp_45 as u64
+    !tmp_45
+    call @sla__str_print(^tmp_40)
+    !s
+    return
+
+@sla__rsa_stdin_read_all(h: u64) -> ptr:
+L_ENTRY:
+    EXPAND VEC_NEW tmp_48
+    all = tmp_48
+    buf = alloc 4096
+    tmp_49 = 0
+    tmp_50 = tmp_49 as u8
+    EXPAND SLA_ARRAY_FILL_U8 buf, tmp_50, 4096
+    tmp_51 = 0
+    err = add tmp_51, 0
+    !tmp_51
+    tmp_52 = 0
+    done = add tmp_52, 0
+    !tmp_52
+    jmp L_WHILE_HEAD_6
+
+L_WHILE_HEAD_6:
+    tmp_53 = 0
+    tmp_54 = eq done, tmp_53
+    !tmp_53
+    br tmp_54 -> L_WHILE_BODY_7, L_WHILE_COND_FALSE_8
+
+L_WHILE_BODY_7:
+    !tmp_54
+    tmp_55 = 0
+    rd = stack_alloc 8
+    store rd+0, tmp_55 as u64
+    !tmp_55
+    tmp_56 = 0
+    tmp_57 = mul tmp_56, 1
+    tmp_58 = ptr_add buf, tmp_57
+    !tmp_57
+    !tmp_56
+    tmp_59 = 4096
+    tmp_60 = ptr_add rd, 0
+    tmp_61 = call @sla__sla_io_read(h, &tmp_58, tmp_59, &tmp_60)
+    !tmp_58
+    !tmp_59
+    !tmp_60
+    rc = tmp_61
+    tmp_62 = 0
+    tmp_63 = ne rc, tmp_62
+    !tmp_62
+    br tmp_63 -> L_THEN_10, L_ELSE_11
+
+L_THEN_10:
+    !tmp_63
+    !err
+    err = add rc, 0
+    tmp_64 = 1
+    !done
+    done = tmp_64
+    jmp L_MERGE_12
+
+L_ELSE_11:
+    !tmp_63
+    tmp_65 = load rd+0 as u64
+    tmp_66 = 0
+    tmp_67 = eq tmp_65, tmp_66
+    !tmp_66
+    br tmp_67 -> L_THEN_13, L_ELSE_14
+
+L_THEN_13:
+    !tmp_67
+    tmp_68 = 1
+    !done
+    done = tmp_68
+    jmp L_MERGE_15
+
+L_ELSE_14:
+    !tmp_67
+    tmp_69 = 0
+    i = add tmp_69, 0
+    !tmp_69
+    tmp_70 = load all+Vec_ptr as ptr
+    __vec_lift0_ptr = tmp_70
+    tmp_71 = load all+Vec_len as u64
+    __vec_lift0_len = tmp_71
+    tmp_72 = load all+Vec_cap as u64
+    __vec_lift0_cap = tmp_72
+    jmp L_WHILE_HEAD_16
+
+L_WHILE_HEAD_16:
+    tmp_73 = load rd+0 as u64
+    tmp_74 = ult i, tmp_73
+    br tmp_74 -> L_WHILE_BODY_17, L_WHILE_COND_FALSE_18
+
+L_WHILE_BODY_17:
+    !tmp_74
+    tmp_75 = mul i, 1
+    tmp_76 = ptr_add buf, tmp_75
+    !tmp_75
+    tmp_77 = load tmp_76+0 as u8
+    !tmp_76
+    tmp_78 = ult __vec_lift0_len, __vec_lift0_cap
+    br tmp_78 -> L_VEC_PUSH_FAST_20, L_VEC_PUSH_SLOW_21
+
+L_VEC_PUSH_FAST_20:
+    !tmp_78
+    tmp_79 = mul __vec_lift0_len, 1
+    tmp_80 = ptr_add __vec_lift0_ptr, tmp_79
+    store tmp_80+0, tmp_77 as u8
+    tmp_81 = 1
+    tmp_82 = add __vec_lift0_len, tmp_81
+    !__vec_lift0_len
+    __vec_lift0_len = add tmp_82, 0
+    !tmp_80
+    !tmp_79
+    !tmp_82
+    !tmp_81
+    jmp L_VEC_PUSH_END_22
+
+L_VEC_PUSH_SLOW_21:
+    !tmp_78
+    store all+Vec_len, __vec_lift0_len as u64
+    EXPAND VEC_PUSH all, tmp_77, 1
+    tmp_83 = load all+Vec_ptr as ptr
+    !__vec_lift0_ptr
+    __vec_lift0_ptr = tmp_83
+    tmp_84 = load all+Vec_len as u64
+    !__vec_lift0_len
+    __vec_lift0_len = tmp_84
+    tmp_85 = load all+Vec_cap as u64
+    !__vec_lift0_cap
+    __vec_lift0_cap = tmp_85
+    jmp L_VEC_PUSH_END_22
+
+L_VEC_PUSH_END_22:
+    ^tmp_77
+    tmp_86 = 1
+    tmp_87 = add i, tmp_86
+    !tmp_86
+    !i
+    i = tmp_87
+    jmp L_WHILE_HEAD_16
+
+L_WHILE_COND_FALSE_18:
+    !tmp_74
+    jmp L_WHILE_EXIT_19
+
+L_WHILE_EXIT_19:
+    store all+Vec_len, __vec_lift0_len as u64
+    !__vec_lift0_len
+    !__vec_lift0_ptr
+    !__vec_lift0_cap
+    !i
+    jmp L_MERGE_15
+
+L_MERGE_15:
+    jmp L_MERGE_12
+
+L_MERGE_12:
+    !rc
+    jmp L_WHILE_HEAD_6
+
+L_WHILE_COND_FALSE_8:
+    !tmp_54
+    jmp L_WHILE_EXIT_9
+
+L_WHILE_EXIT_9:
+    EXPAND VEC_LEN tmp_90, all
+    total = tmp_90
+    EXPAND FORMAT_BEGIN tmp_91, 0
+    __e = tmp_91
+    empty = alloc 16
+    EXPAND STR_PTR tmp_92, __e
+    tmp_93 = tmp_92 as u64
+    store empty+0, tmp_93 as u64
+    !tmp_93
+    EXPAND STR_LEN tmp_94, __e
+    store empty+8, tmp_94 as u64
+    !tmp_94
+    tmp_95 = 0
+    tmp_96 = ne err, tmp_95
+    !tmp_95
+    br tmp_96 -> L_THEN_23, L_ELSE_24
+
+L_THEN_23:
+    !tmp_96
+    tmp_97 = alloc 20
+    store tmp_97+0, ^empty as ptr
+    tmp_98 = 0
+    store tmp_97+8, tmp_98 as u64
+    !tmp_98
+    store tmp_97+16, err as i32
+    EXPAND VEC_FREE all
+    !buf
+    !err
+    !done
+    !total
+    EXPAND VEC_FREE __e
+    !empty
+    !h
+    return tmp_97
+L_ELSE_24:
+    !tmp_96
+    jmp L_MERGE_25
+
+L_MERGE_25:
+    tmp_100 = alloc 20
+    tmp_101 = call @sla__str_from_bytes_v(^all)
+    store tmp_100+0, ^tmp_101 as ptr
+    store tmp_100+8, total as u64
+    tmp_102 = 0
+    store tmp_100+16, tmp_102 as i32
+    !tmp_102
+    !buf
+    !err
+    !done
+    !total
+    EXPAND VEC_FREE __e
+    !empty
+    !h
+    return tmp_100
+
+@main() -> i32:
+L_ENTRY:
+    tmp_103 = call @sla__sla_io_stdin()
+    h = tmp_103
+    EXPAND FORMAT_BEGIN tmp_104, 26
+    @const SLA_STR_2 = utf8:""
+    tmp_106 = &SLA_STR_2
+    EXPAND FORMAT_PUSH_BYTES tmp_105, tmp_104, tmp_106, 0
+    !tmp_106
+    buf = tmp_104
+    tmp_107 = 1
+    tmp_108 = alloc 8
+    br tmp_107 -> L_THEN_26, L_ELSE_27
+
+L_THEN_26:
+    !tmp_107
+    tmp_109 = call @sla__rsa_stdin_read_all(h)
+    __rt = tmp_109
+    EXPAND FORMAT_BEGIN tmp_110, 26
+    tmp_112 = load __rt+0 as ptr
+    tmp_113 = load tmp_112+0 as u64
+    tmp_114 = load tmp_112+8 as u64
+    tmp_115 = tmp_113 as ptr
+    EXPAND FORMAT_PUSH_BYTES tmp_111, tmp_110, tmp_115, tmp_114
+    !tmp_115
+    !tmp_114
+    !tmp_113
+    !tmp_112
+    EXPAND VEC_FREE buf
+    buf = tmp_110
+    tmp_116 = load __rt+16 as i32
+    tmp_117 = 0
+    tmp_118 = eq tmp_116, tmp_117
+    !tmp_116
+    !tmp_117
+    tmp_119 = alloc 8
+    br tmp_118 -> L_THEN_29, L_ELSE_30
+
+L_THEN_29:
+    !tmp_118
+    tmp_120 = load __rt+8 as u64
+    EXPAND RESULT_NEW_OK tmp_121, tmp_120
+    !tmp_120
+    store tmp_119+0, tmp_121 as ptr
+    ^tmp_121
+    jmp L_MERGE_31
+
+L_ELSE_30:
+    !tmp_118
+    tmp_122 = load __rt+16 as i32
+    EXPAND RESULT_NEW_ERR tmp_123, tmp_122
+    !tmp_122
+    store tmp_119+0, tmp_123 as ptr
+    ^tmp_123
+    jmp L_MERGE_31
+
+L_MERGE_31:
+    tmp_124 = load tmp_119+0 as ptr
+    !tmp_119
+    store tmp_108+0, tmp_124 as ptr
+    ^tmp_124
+    !__rt
+    jmp L_MERGE_28
+
+L_ELSE_27:
+    !tmp_107
+    tmp_125 = 0
+    EXPAND RESULT_NEW_ERR tmp_126, tmp_125
+    !tmp_125
+    store tmp_108+0, tmp_126 as ptr
+    ^tmp_126
+    jmp L_MERGE_28
+
+L_MERGE_28:
+    tmp_127 = load tmp_108+0 as ptr
+    !tmp_108
+    r = tmp_127
+    tmp_128 = load r+0 as i64
+L_MATCH_TEST_33:
+    tmp_129 = eq tmp_128, 0
+    br tmp_129 -> L_MATCH_ARM_35, L_MATCH_MISS_38
+
+L_MATCH_MISS_38:
+    !tmp_129
+    jmp L_MATCH_TEST_34
+
+L_MATCH_ARM_35:
+    !tmp_129
+    tmp_130 = load r+8 as u64
+    @const SLA_STR_3 = utf8:"n="
+    call @sa_print_bytes(&SLA_STR_3, 2)
+    tmp_131 = call @sa_fmt_u64(tmp_130, 10)
+    tmp_132 = call @sa_fmt_buffer_data(tmp_131)
+    tmp_133 = call @sa_fmt_buffer_len(tmp_131)
+    tmp_134 = tmp_132
+    call @sa_print_bytes(&tmp_134, tmp_133)
+    call @sa_fmt_buffer_free(^tmp_131)
+    !tmp_134
+    !tmp_133
+    @const SLA_STR_4 = utf8:"\n"
+    call @sa_print_bytes(&SLA_STR_4, 1)
+    EXPAND STRING_BUF_AS_STR tmp_135, buf
+    v = tmp_135
+    call @sla__str_println(^v)
+    tmp_136 = 0
+    !tmp_130
+    !h
+    EXPAND VEC_FREE buf
+    !r
+    return tmp_136
+
+L_MATCH_TEST_34:
+    tmp_137 = eq tmp_128, 1
+    br tmp_137 -> L_MATCH_ARM_36, L_MATCH_MISS_39
+
+L_MATCH_MISS_39:
+    !tmp_137
+    jmp L_MATCH_SKIP_37
+
+L_MATCH_ARM_36:
+    !tmp_137
+    tmp_138 = load r+16 as u64
+    @const SLA_STR_5 = utf8:"err="
+    call @sa_print_bytes(&SLA_STR_5, 4)
+    tmp_139 = tmp_138
+    call @sa_print_bytes(&tmp_139, 1)
+    @const SLA_STR_6 = utf8:"\n"
+    call @sa_print_bytes(&SLA_STR_6, 1)
+    tmp_140 = 2
+    !tmp_138
+    !h
+    EXPAND VEC_FREE buf
+    !r
+    return tmp_140
+
+L_MATCH_SKIP_37:
+    jmp L_MATCH_MERGE_32
+L_MATCH_MERGE_32:
+    !tmp_128
+    panic(2)
+

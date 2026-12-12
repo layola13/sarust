@@ -1,0 +1,390 @@
+// sagrep (rsa): literal-search grep in the Rust subset.
+//
+// IO surface (muse 49029): std::env::args().collect(),
+// std::fs::read_to_string(path),
+// std::io::read_to_string(std::io::stdin()).
+// Errors are i32 SA_STD_ERR codes (10 = PERMISSION_DENIED when no
+// host policy context allows the read).
+//
+// Known gaps (recorded, not hidden):
+// - eprintln! has no SLA form yet, so diagnostics go to stdout.
+// - -r / --files need a directory-listing surface (read_dir),
+//   which is not in the 49029 slice; they fail loudly, exit 2.
+// - The runtime args JSON drops empty-string argv entries, so an
+//   empty pattern cannot reach this program.
+
+fn id_str(s: String) -> String {
+    return s;
+}
+
+fn dup_into(s: String, out: &mut Vec<String>) {
+    out.push(id_str(format!("{}", s)));
+    out.push(s);
+}
+
+fn usage() -> i32 {
+    println!("usage: sagrep [-r] [-n] [-i] [-c] [-F] [-l] PATTERN [FILE...]");
+    println!("       sagrep --files DIR");
+    return 2;
+}
+
+fn line_matches(line: &str, pattern: &str, ignore_case: bool) -> bool {
+    // ignore_case is rejected in main (no folding path yet).
+    return line.contains(pattern);
+}
+
+// Returns the number of matching lines. Prints per the mode flags.
+// The trailing empty split part of a newline-terminated text can
+// never match a non-empty pattern, so one pass is enough.
+fn scan(
+    text: String,
+    pattern: &str,
+    name: String,
+    show_prefix: bool,
+    show_numbers: bool,
+    count_only: bool,
+    list_only: bool,
+    ignore_case: bool,
+) -> i64 {
+    let binary: bool = text.contains("\0");
+    let mut hits: i64 = 0;
+    let mut lineno: i64 = 0;
+    for line in text.split("\n") {
+        lineno = lineno + 1;
+        if line_matches(line, pattern, ignore_case) {
+            hits = hits + 1;
+            if !count_only && !list_only && !binary {
+                if show_prefix && show_numbers {
+                    println!("{}:{}:{}", name, lineno, line);
+                } else if show_prefix {
+                    println!("{}:{}", name, line);
+                } else if show_numbers {
+                    println!("{}:{}", lineno, line);
+                } else {
+                    println!("{}", line);
+                }
+            }
+        }
+    }
+    if list_only {
+        if hits > 0 {
+            println!("{}", name);
+        }
+    } else if count_only {
+        if show_prefix {
+            println!("{}:{}", name, hits);
+        } else {
+            println!("{}", hits);
+        }
+    } else if binary && hits > 0 {
+        println!("Binary file {} matches", name);
+    }
+    return hits;
+}
+
+// Match-arm blocks cannot hold assignment statements in the subset
+// parser yet, so the read result is folded through this helper:
+// -1 means the read failed (diagnostic already printed).
+fn scan_result(
+    r: Result<String, i32>,
+    pattern: &str,
+    name: String,
+    show_prefix: bool,
+    show_numbers: bool,
+    count_only: bool,
+    list_only: bool,
+    ignore_case: bool,
+) -> i64 {
+    match r {
+        Ok(text) => {
+            return scan(
+                text,
+                pattern,
+                name,
+                show_prefix,
+                show_numbers,
+                count_only,
+                list_only,
+                ignore_case,
+            );
+        },
+        Err(e) => {
+            println!("sagrep: {}: error {}", name, e);
+            return -1;
+        },
+    }
+}
+
+// Option state bits: 1 -n, 2 -c, 4 -l, 8 -i, 16 -r, 32 --files,
+// 64 seen --, 128 have pattern, 256 bad option.
+// Returns "" when the argument was consumed as an option, else the
+// argument itself (the pattern). Returning the value is the subset
+// form that survives borrow-then-move checking.
+fn classify_arg(arg: String, state: &mut i64) -> String {
+    if (*state & 64) == 0 && arg.len() == 2 && arg.contains("--") {
+        *state = *state | 64;
+        return format!("{}", "");
+    }
+    if (*state & 64) == 0 && arg.len() == 7 && arg.contains("--files") {
+        *state = *state | 32;
+        return format!("{}", "");
+    }
+    if (*state & 64) == 0 && arg.len() >= 2 && arg.contains("-") {
+        // Starts with '-' iff the first split part is empty.
+        let mut starts_dash: bool = false;
+        let mut seen_part: bool = false;
+        for part in arg.split("-") {
+            if !seen_part {
+                seen_part = true;
+                if part.len() == 0 {
+                    starts_dash = true;
+                }
+            }
+        }
+        if starts_dash {
+            let mut cpos: i64 = 0;
+            for c in arg.chars() {
+                if cpos > 0 {
+                    if c as i32 == 110 {
+                        *state = *state | 1;
+                    } else if c as i32 == 99 {
+                        *state = *state | 2;
+                    } else if c as i32 == 108 {
+                        *state = *state | 4;
+                    } else if c as i32 == 105 {
+                        *state = *state | 8;
+                    } else if c as i32 == 70 {
+                        // Literal search is the only mode.
+                    } else if c as i32 == 114 {
+                        *state = *state | 16;
+                    } else {
+                        *state = *state | 256;
+                    }
+                }
+                cpos = cpos + 1;
+            }
+            return format!("{}", "");
+        }
+    }
+    return arg;
+}
+
+fn process_arg(
+    arg: String,
+    state: &mut i64,
+    pattern_box: &mut Vec<String>,
+    files: &mut Vec<String>,
+) -> i64 {
+    if (*state & 128) != 0 {
+        files.push(arg);
+        return 0;
+    }
+    let rest: String = classify_arg(arg, state);
+    if (*state & 256) != 0 {
+        return 2;
+    }
+    if rest.len() > 0 {
+        pattern_box.push(rest);
+        *state = *state | 128;
+    }
+    return 0;
+}
+
+fn scan_file(
+    path: String,
+    pattern: &str,
+    show_prefix: bool,
+    show_numbers: bool,
+    count_only: bool,
+    list_only: bool,
+    ignore_case: bool,
+) -> i64 {
+    if path.len() == 1 && path.contains("-") {
+        return scan_result(
+            std::io::read_to_string(std::io::stdin()),
+            pattern,
+            format!("{}", "(standard input)"),
+            show_prefix,
+            show_numbers,
+            count_only,
+            list_only,
+            ignore_case,
+        );
+    }
+    let mut name_box: Vec<String> = Vec::new();
+    dup_into(path, &mut name_box);
+    let name: String = match name_box.pop() {
+        Some(n) => n,
+        None => format!("{}", ""),
+    };
+    let path2: String = match name_box.pop() {
+        Some(m) => m,
+        None => format!("{}", ""),
+    };
+    return scan_result(
+        std::fs::read_to_string(path2),
+        pattern,
+        name,
+        show_prefix,
+        show_numbers,
+        count_only,
+        list_only,
+        ignore_case,
+    );
+}
+
+fn move_one(from: &mut Vec<String>, to: &mut Vec<String>) {
+    match from.pop() {
+        Some(x) => {
+            to.push(x);
+        },
+        None => {
+            println!("");
+        },
+    }
+}
+
+fn process_one(
+    rev: &mut Vec<String>,
+    state: &mut i64,
+    pattern_box: &mut Vec<String>,
+    files: &mut Vec<String>,
+) -> i64 {
+    match rev.pop() {
+        Some(a) => {
+            return process_arg(a, state, pattern_box, files);
+        },
+        None => {
+            return 0;
+        },
+    }
+}
+
+fn scan_one(
+    frev: &mut Vec<String>,
+    pattern: &str,
+    show_prefix: bool,
+    show_numbers: bool,
+    count_only: bool,
+    list_only: bool,
+    ignore_case: bool,
+) -> i64 {
+    match frev.pop() {
+        Some(path) => {
+            return scan_file(
+                path,
+                pattern,
+                show_prefix,
+                show_numbers,
+                count_only,
+                list_only,
+                ignore_case,
+            );
+        },
+        None => {
+            return -1;
+        },
+    }
+}
+
+fn main() -> i32 {
+    // Vec<String> element copy has no subset form yet (index bind
+    // moves the element, clone on an index is rejected), so argv is
+    // consumed with pop(); reversing first restores front order.
+    let mut args: Vec<String> = std::env::args().collect();
+    let mut rev: Vec<String> = Vec::new();
+    while args.len() > 0 {
+        move_one(&mut args, &mut rev);
+    }
+    // Drop argv[0].
+    let mut sink: Vec<String> = Vec::new();
+    if rev.len() > 0 {
+        move_one(&mut rev, &mut sink);
+    }
+    let mut state: i64 = 0;
+    let mut pattern_box: Vec<String> = Vec::new();
+    let mut files: Vec<String> = Vec::new();
+    while rev.len() > 0 {
+        let code: i64 = process_one(&mut rev, &mut state, &mut pattern_box, &mut files);
+        if code != 0 {
+            println!("sagrep: unsupported option");
+            return usage();
+        }
+    }
+    if (state & 32) != 0 {
+        println!("sagrep: --files needs a directory-listing surface (not in the muse 49029 IO slice)");
+        return 2;
+    }
+    if (state & 8) != 0 {
+        println!("sagrep: -i has no folding path yet (recorded gap)");
+        return 2;
+    }
+    if (state & 16) != 0 {
+        println!("sagrep: -r needs a directory-listing surface (not in the muse 49029 IO slice)");
+        return 2;
+    }
+    if state & 128 == 0 {
+        return usage();
+    }
+    let pattern: String = match pattern_box.pop() {
+        Some(p) => p,
+        None => format!("{}", ""),
+    };
+    let pattern_raw = format!("{}", pattern);
+    if pattern_raw.len() == 0 {
+        println!("sagrep: empty pattern");
+        return 2;
+    }
+    let show_numbers: bool = (state & 1) != 0;
+    let count_only: bool = (state & 2) != 0;
+    let list_only: bool = (state & 4) != 0;
+    let ignore_case: bool = (state & 8) != 0;
+    let mut total_hits: i64 = 0;
+    let mut had_error: bool = false;
+    if files.len() == 0 {
+        let h: i64 = scan_result(
+            std::io::read_to_string(std::io::stdin()),
+            &pattern_raw,
+            format!("{}", "(standard input)"),
+            false,
+            show_numbers,
+            count_only,
+            list_only,
+            ignore_case,
+        );
+        if h < 0 {
+            had_error = true;
+        } else {
+            total_hits = total_hits + h;
+        }
+    } else {
+        let show_prefix: bool = files.len() > 1;
+        let mut frev: Vec<String> = Vec::new();
+        while files.len() > 0 {
+            move_one(&mut files, &mut frev);
+        }
+        while frev.len() > 0 {
+            let h: i64 = scan_one(
+                &mut frev,
+                &pattern_raw,
+                show_prefix,
+                show_numbers,
+                count_only,
+                list_only,
+                ignore_case,
+            );
+            if h < 0 {
+                had_error = true;
+            } else {
+                total_hits = total_hits + h;
+            }
+        }
+    }
+    if had_error {
+        return 2;
+    }
+    if total_hits > 0 {
+        return 0;
+    }
+    return 1;
+}

@@ -1,0 +1,27 @@
+// sagrep_core.rsa v3 — search core probe, unrolled lines (v2 hit two walls:
+// Vec<Str>.push of a Str is rejected by the SLA checker, and split() borrows
+// text across the loop which the M4 checker rejects). Same contains/-n/-c
+// semantics as sagrep.rsa, input as literals (no argv/fs/stdin in v1).
+fn check(line: &str, pattern: &str, n: u64) -> i64 {
+    if line.contains(pattern) {
+        println!("{}:{}", n, line);
+        return 1;
+    }
+    return 0;
+}
+
+fn main() -> i32 {
+    let pattern: &str = "needle";
+    let mut hits: i64 = 0;
+    hits = hits + check("needle", pattern, 1);
+    hits = hits + check("NeEdLe", pattern, 2);
+    hits = hits + check("not it", pattern, 3);
+    hits = hits + check("needle needle", pattern, 4);
+    hits = hits + check("", pattern, 5);
+    hits = hits + check("last needle", pattern, 6);
+    println!("count={}", hits);
+    if hits > 0 {
+        return 0;
+    }
+    return 1;
+}

@@ -1,0 +1,224 @@
+@import "sa_std/fs.sai"
+@import "sa_std/string.sa"
+@import "sa_std/string/string/string.sai"
+@import "sa_std/io/io.sai"
+@import "sa_std/fmt/fmt.sai"
+@import "sa_std/string.sa"
+@import "sa_std/string/string/string.sai"
+@import "sa_std/io/io.sai"
+@import "sa_std/fmt/fmt.sai"
+@import "sa_std/string.sa"
+@import "sa_std/string/string/string.sai"
+@import "sa_std/io/io.sai"
+@import "sa_std/fmt/fmt.sai"
+@import "sa_std/string.sa"
+@import "sa_std/string/string/string.sai"
+@import "sa_std/io/io.sai"
+@import "sa_std/fmt/fmt.sai"
+@import "sa_std/string.sa"
+@import "sa_std/io/print.sai"
+@import "sa_std/fmt.sai"
+@import "sa_std/string.sa"
+@import "sa_std/string_format.sa"
+@import "sa_std/io/print.sai"
+@import "sa_std/fmt.sai"
+
+[MACRO] SLA_ARRAY_FILL_U8 %array_ptr, %value, %length
+    call @sa_mem_set(&%array_ptr, %value, %length)
+[END_MACRO]
+@import "sa_std/core/result.sa"
+@const SLA_FNPTR_VT_sla_fs_read_to_string = vtable { call = @sla__sla_fs_read_to_string }
+@const SLA_FNPTR_VT_str_print = vtable { call = @sla__str_print }
+@const SLA_FNPTR_VT_str_println = vtable { call = @sla__str_println }
+@const SLA_FNPTR_VT_main = vtable { call = @main }
+@sla__sla_fs_read_to_string(path: ptr, path_len: u64, max_bytes: u64) -> ptr:
+L_ENTRY:
+    tmp_0 = call @sa_fs_read_to_string(&path, path_len, max_bytes)
+    tmp_2 = load tmp_0+0 as i32
+    tmp_3 = eq tmp_2, 0
+    br tmp_3 -> L_FALLIBLE_OK_0, L_FALLIBLE_ERR_1
+
+L_FALLIBLE_OK_0:
+    tmp_4 = load tmp_0+8 as u64
+    EXPAND RESULT_NEW_OK tmp_1, tmp_4
+    !tmp_2
+    !tmp_4
+    jmp L_FALLIBLE_END_2
+
+L_FALLIBLE_ERR_1:
+    EXPAND RESULT_NEW_ERR tmp_1, tmp_2
+    !tmp_2
+    jmp L_FALLIBLE_END_2
+
+L_FALLIBLE_END_2:
+    !tmp_3
+    !tmp_0
+    r = tmp_1
+    tmp_5 = load r+0 as i64
+L_MATCH_TEST_4:
+    tmp_6 = eq tmp_5, 0
+    br tmp_6 -> L_MATCH_ARM_6, L_MATCH_MISS_9
+
+L_MATCH_MISS_9:
+    !tmp_6
+    jmp L_MATCH_TEST_5
+
+L_MATCH_ARM_6:
+    !tmp_6
+    tmp_7 = load r+8 as u64
+    tmp_8 = alloc 8
+    store tmp_8+0, tmp_7 as u64
+    EXPAND RESULT_NEW_OK tmp_9, tmp_8
+    !tmp_8
+    !tmp_7
+    !r
+    !path
+    !path_len
+    !max_bytes
+    return tmp_9
+
+L_MATCH_TEST_5:
+    tmp_10 = eq tmp_5, 1
+    br tmp_10 -> L_MATCH_ARM_7, L_MATCH_MISS_10
+
+L_MATCH_MISS_10:
+    !tmp_10
+    jmp L_MATCH_SKIP_8
+
+L_MATCH_ARM_7:
+    !tmp_10
+    tmp_11 = load r+16 as i32
+    EXPAND RESULT_NEW_ERR tmp_12, tmp_11
+    !tmp_11
+    !r
+    !path
+    !path_len
+    !max_bytes
+    return tmp_12
+
+L_MATCH_SKIP_8:
+    jmp L_MATCH_MERGE_3
+L_MATCH_MERGE_3:
+    !tmp_5
+    panic(2)
+
+@sla__str_print(^s: ptr):
+L_ENTRY:
+    tmp_14 = load s+0 as u64
+    tmp_15 = tmp_14 as ptr
+    p = add tmp_15, 0
+    !tmp_15
+    tmp_16 = load s+8 as u64
+    call @sa_print_bytes(&p, tmp_16)
+    !tmp_16
+    !p
+    !s
+    return
+
+@sla__str_println(^s: ptr):
+L_ENTRY:
+    tmp_17 = alloc 16
+    tmp_18 = load s+0 as u64
+    store tmp_17+0, tmp_18 as u64
+    !tmp_18
+    tmp_19 = load s+8 as u64
+    store tmp_17+8, tmp_19 as u64
+    !tmp_19
+    call @sla__str_print(^tmp_17)
+    tmp_20 = alloc 16
+    @const SLA_STR_0 = utf8:"\n\0"
+    tmp_23 = 1
+    tmp_22 = stack_alloc Slice_SIZE
+    EXPAND SLICE_NEW tmp_22, &SLA_STR_0, tmp_23
+    !tmp_23
+    EXPAND STR_PTR tmp_21, tmp_22
+    tmp_24 = tmp_21 as u64
+    store tmp_20+0, tmp_24 as u64
+    !tmp_24
+    @const SLA_STR_1 = utf8:"\n\0"
+    tmp_27 = 1
+    tmp_26 = stack_alloc Slice_SIZE
+    EXPAND SLICE_NEW tmp_26, &SLA_STR_1, tmp_27
+    !tmp_27
+    EXPAND STR_LEN tmp_25, tmp_26
+    store tmp_20+8, tmp_25 as u64
+    !tmp_25
+    call @sla__str_print(^tmp_20)
+    !s
+    return
+
+@main() -> i32:
+L_ENTRY:
+    @const SLA_STR_2 = utf8:"/media/vdb/ruili/sagrep-rsa/probe49029/no-such-file.txt\0"
+    tmp_30 = 55
+    tmp_29 = stack_alloc Slice_SIZE
+    EXPAND SLICE_NEW tmp_29, &SLA_STR_2, tmp_30
+    !tmp_30
+    EXPAND STR_PTR tmp_28, tmp_29
+    @const SLA_STR_3 = utf8:"/media/vdb/ruili/sagrep-rsa/probe49029/no-such-file.txt\0"
+    tmp_33 = 55
+    tmp_32 = stack_alloc Slice_SIZE
+    EXPAND SLICE_NEW tmp_32, &SLA_STR_3, tmp_33
+    !tmp_33
+    EXPAND STR_LEN tmp_31, tmp_32
+    tmp_34 = 1000000000
+    tmp_35 = call @sla__sla_fs_read_to_string(tmp_28, tmp_31, tmp_34)
+    !tmp_28
+    !tmp_31
+    !tmp_34
+    r = tmp_35
+    tmp_36 = load r+0 as i64
+L_MATCH_TEST_12:
+    tmp_37 = eq tmp_36, 0
+    br tmp_37 -> L_MATCH_ARM_14, L_MATCH_MISS_17
+
+L_MATCH_MISS_17:
+    !tmp_37
+    jmp L_MATCH_TEST_13
+
+L_MATCH_ARM_14:
+    !tmp_37
+    tmp_38 = load r+8 as ptr
+    @const SLA_STR_4 = utf8:"unexpected ok"
+    call @sa_print_bytes(&SLA_STR_4, 13)
+    @const SLA_STR_5 = utf8:"\n"
+    call @sa_print_bytes(&SLA_STR_5, 1)
+    tmp_39 = 0
+    !tmp_38
+    !r
+    return tmp_39
+
+L_MATCH_TEST_13:
+    tmp_40 = eq tmp_36, 1
+    br tmp_40 -> L_MATCH_ARM_15, L_MATCH_MISS_18
+
+L_MATCH_MISS_18:
+    !tmp_40
+    jmp L_MATCH_SKIP_16
+
+L_MATCH_ARM_15:
+    !tmp_40
+    tmp_41 = load r+16 as i32
+    @const SLA_STR_6 = utf8:"err="
+    call @sa_print_bytes(&SLA_STR_6, 4)
+    tmp_42 = call @sa_fmt_i64(tmp_41, 10)
+    tmp_43 = call @sa_fmt_buffer_data(tmp_42)
+    tmp_44 = call @sa_fmt_buffer_len(tmp_42)
+    tmp_45 = tmp_43
+    call @sa_print_bytes(&tmp_45, tmp_44)
+    call @sa_fmt_buffer_free(^tmp_42)
+    !tmp_45
+    !tmp_44
+    @const SLA_STR_7 = utf8:"\n"
+    call @sa_print_bytes(&SLA_STR_7, 1)
+    tmp_46 = 2
+    !tmp_41
+    !r
+    return tmp_46
+
+L_MATCH_SKIP_16:
+    jmp L_MATCH_MERGE_11
+L_MATCH_MERGE_11:
+    !tmp_36
+    panic(2)
+

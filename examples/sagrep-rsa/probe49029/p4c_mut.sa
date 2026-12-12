@@ -1,0 +1,142 @@
+@import "sa_std/string.sa"
+@import "sa_std/string/string/string.sai"
+@import "sa_std/io/io.sai"
+@import "sa_std/fmt/fmt.sai"
+@import "sa_std/string.sa"
+@import "sa_std/string/string/string.sai"
+@import "sa_std/io/io.sai"
+@import "sa_std/fmt/fmt.sai"
+@import "sa_std/string.sa"
+@import "sa_std/string/string/string.sai"
+@import "sa_std/io/io.sai"
+@import "sa_std/fmt/fmt.sai"
+@import "sa_std/string.sa"
+@import "sa_std/string/string/string.sai"
+@import "sa_std/io/io.sai"
+@import "sa_std/fmt/fmt.sai"
+@import "sa_std/string.sa"
+@import "sa_std/io/print.sai"
+@import "sa_std/fmt.sai"
+@import "sa_std/string.sa"
+@import "sa_std/string_format.sa"
+@import "sa_std/fmt.sai"
+@import "sa_std/core/mem.sa"
+
+[MACRO] SLA_ARRAY_FILL_U8 %array_ptr, %value, %length
+    call @sa_mem_set(&%array_ptr, %value, %length)
+[END_MACRO]
+@import "sa_std/ffi.sa"
+@const SLA_FNPTR_VT_str_print = vtable { call = @sla__str_print }
+@const SLA_FNPTR_VT_str_println = vtable { call = @sla__str_println }
+@const SLA_FNPTR_VT_set_str = vtable { call = @sla__set_str }
+@const SLA_FNPTR_VT_main = vtable { call = @main }
+@sla__str_print(^s: ptr):
+L_ENTRY:
+    tmp_0 = load s+0 as u64
+    tmp_1 = tmp_0 as ptr
+    p = add tmp_1, 0
+    !tmp_1
+    tmp_2 = load s+8 as u64
+    call @sa_print_bytes(&p, tmp_2)
+    !tmp_2
+    !p
+    !s
+    return
+
+@sla__str_println(^s: ptr):
+L_ENTRY:
+    tmp_3 = alloc 16
+    tmp_4 = load s+0 as u64
+    store tmp_3+0, tmp_4 as u64
+    !tmp_4
+    tmp_5 = load s+8 as u64
+    store tmp_3+8, tmp_5 as u64
+    !tmp_5
+    call @sla__str_print(^tmp_3)
+    tmp_6 = alloc 16
+    @const SLA_STR_0 = utf8:"\n\0"
+    tmp_9 = 1
+    tmp_8 = stack_alloc Slice_SIZE
+    EXPAND SLICE_NEW tmp_8, &SLA_STR_0, tmp_9
+    !tmp_9
+    EXPAND STR_PTR tmp_7, tmp_8
+    tmp_10 = tmp_7 as u64
+    store tmp_6+0, tmp_10 as u64
+    !tmp_10
+    @const SLA_STR_1 = utf8:"\n\0"
+    tmp_13 = 1
+    tmp_12 = stack_alloc Slice_SIZE
+    EXPAND SLICE_NEW tmp_12, &SLA_STR_1, tmp_13
+    !tmp_13
+    EXPAND STR_LEN tmp_11, tmp_12
+    store tmp_6+8, tmp_11 as u64
+    !tmp_11
+    call @sla__str_print(^tmp_6)
+    !s
+    return
+
+@sla__set_str(&out: ptr, ^v: ptr):
+L_ENTRY:
+    call @sa_mem_copy(&out, &v, 16)
+    ^v
+    !out
+    return
+
+@main() -> i32:
+L_ENTRY:
+    EXPAND FORMAT_BEGIN tmp_14, 26
+    @const SLA_STR_2 = utf8:"before"
+    tmp_16 = &SLA_STR_2
+    EXPAND FORMAT_PUSH_BYTES tmp_15, tmp_14, tmp_16, 6
+    !tmp_16
+    lit = tmp_14
+    s = alloc 16
+    EXPAND STR_PTR tmp_17, lit
+    tmp_18 = tmp_17 as u64
+    store s+0, tmp_18 as u64
+    !tmp_18
+    EXPAND STR_LEN tmp_19, lit
+    store s+8, tmp_19 as u64
+    !tmp_19
+    after = alloc 16
+    @const SLA_STR_3 = utf8:"after\0"
+    tmp_22 = 5
+    tmp_21 = stack_alloc Slice_SIZE
+    EXPAND SLICE_NEW tmp_21, &SLA_STR_3, tmp_22
+    !tmp_22
+    EXPAND STR_PTR tmp_20, tmp_21
+    tmp_23 = tmp_20 as u64
+    store after+0, tmp_23 as u64
+    !tmp_23
+    @const SLA_STR_4 = utf8:"after\0"
+    tmp_26 = 5
+    tmp_25 = stack_alloc Slice_SIZE
+    EXPAND SLICE_NEW tmp_25, &SLA_STR_4, tmp_26
+    !tmp_26
+    EXPAND STR_LEN tmp_24, tmp_25
+    store after+8, tmp_24 as u64
+    !tmp_24
+    tmp_27 = ptr_add s, 0
+    tmp_28 = alloc 16
+    tmp_29 = load after+0 as u64
+    store tmp_28+0, tmp_29 as u64
+    !tmp_29
+    tmp_30 = load after+8 as u64
+    store tmp_28+8, tmp_30 as u64
+    !tmp_30
+    call @sla__set_str(&tmp_27, ^tmp_28)
+    !tmp_27
+    tmp_31 = alloc 16
+    tmp_32 = load s+0 as u64
+    store tmp_31+0, tmp_32 as u64
+    !tmp_32
+    tmp_33 = load s+8 as u64
+    store tmp_31+8, tmp_33 as u64
+    !tmp_33
+    call @sla__str_println(^tmp_31)
+    tmp_34 = 0
+    EXPAND VEC_FREE lit
+    !s
+    !after
+    return tmp_34
+

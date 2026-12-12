@@ -1,0 +1,57 @@
+@import "sla_std/wrap/env.sla"
+@import "sla_std/wrap/io.sla"
+@import "sla_std/str.sla"
+@import "sa_std/string.sa"
+@import "sa_std/io/print.sai"
+@import "sa_std/fmt.sai"
+struct RsaStdinRead {
+    text: Str,
+    n: u64,
+    err: i32,
+}
+fn rsa_stdin_read_all(h: u64) -> RsaStdinRead {
+    let all: Vec<u8> = Vec::new();
+    let buf = [0u8; 4096];
+    let err: i32 = 0;
+    let done: u64 = 0;
+    while done == 0 {
+        let rd: u64 = 0;
+        let rc = sla_io_read(h, &buf[0], 4096, &rd);
+        if rc != 0 {
+            err = rc;
+            done = 1;
+        } else if rd == 0 {
+            done = 1;
+        } else {
+            let i: u64 = 0;
+            while i < rd {
+                all.push(buf[i]);
+                i = i + 1;
+            }
+        };
+    }
+    let total = all.len();
+    let __e = format("");
+    let empty: Str = Str { ptr: STR_PTR(__e) as u64, len: STR_LEN(__e) };
+    if err != 0 {
+        return RsaStdinRead { text: empty, n: 0, err: err };
+    };
+    return RsaStdinRead { text: str_from_bytes_v(all), n: total, err: 0 };
+}
+fn main() -> i32 {
+    let h = sla_io_stdin();
+    let buf = format("{}", "");
+    let r = (if true { let __rt = rsa_stdin_read_all(h); buf = format("{}", __rt.text); if __rt.err == 0 { Ok(__rt.n) } else { Err(__rt.err) } } else { Err(0) });
+    match r {
+        Ok(n) => {
+            println("n={}", n);
+            let v = STRING_BUF_AS_STR(buf);
+            str_println(v);
+            return 0;
+        },
+        Err(e) => {
+            println("err={}", e);
+            return 2;
+        },
+    };
+}

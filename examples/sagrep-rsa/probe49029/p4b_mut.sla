@@ -1,0 +1,14 @@
+@import "sla_std/str.sla"
+@import "sa_std/string.sa"
+@import "sa_std/io/print.sai"
+@import "sa_std/fmt.sai"
+fn set_str(out: &Str, v: Str) -> void {
+    *out = v;
+}
+fn main() -> i32 {
+    let lit = format("{}", "before");
+    let s: Str = Str { ptr: STR_PTR(lit) as u64, len: STR_LEN(lit) };
+    set_str(&s, format("{}", "after"));
+    str_println(s);
+    return 0;
+}

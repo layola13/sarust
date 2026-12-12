@@ -1,0 +1,6 @@
+fn main() -> i32 {
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(format!("{}", "hello"));
+    println!("{}", lines.len());
+    return 0;
+}

@@ -1,0 +1,8 @@
+@import "sla_std/wrap/env.sla"
+@import "sa_std/io/print.sai"
+@import "sa_std/fmt.sai"
+fn main() -> i32 {
+    let n = sa_env_argc();
+    println("argc={}", n);
+    return 0;
+}

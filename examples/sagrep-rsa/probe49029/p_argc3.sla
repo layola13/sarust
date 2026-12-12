@@ -1,0 +1,9 @@
+@import "sla_std/wrap/env.sla"
+@import "sa_std/io/print.sai"
+@import "sa_std/fmt.sai"
+fn main() -> i32 {
+    let buf = sla_env_args_json();
+    let n = sla_env_buffer_len(buf);
+    println!("n={}", n);
+    return 0;
+}

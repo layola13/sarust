@@ -1,0 +1,81 @@
+# sagrep rsa package (muse 49265)
+snapshot: 2026-12-12 10:41:43 CST on 25027, source dir /media/vdb/ruili/sagrep-rsa
+contents: sagrep.rsa + emitted sagrep.sla, sagrep_core.*, RESULT.md (verify record, 2026-12-12 08:12, eight-grid 0/8), build logs, core/grep outputs, small fixture text.txt, patch49029.py, probe49029 sources/scripts
+excluded: corpus (probe49029/big.txt), binaries (*-bin, probe executables), *.o, .sa_cache/.sla-cache, tt* in-flight probes
+note: no standalone build/verify/bench script existed in the source dir at snapshot; build logs + RESULT.md carry the commands/records. Main worker still active on runnable version (tt.rsa modified 10:41 CST); sagrep.rsa/sagrep.sla stable since 10:21 CST.
+
+## files
+sagrep-rsa/PACKAGE-NOTE.md
+sagrep-rsa/RESULT.md
+sagrep-rsa/build-core-zig.log
+sagrep-rsa/build-core.log
+sagrep-rsa/core-n.out
+sagrep-rsa/core.err
+sagrep-rsa/core.out
+sagrep-rsa/grep-n.out
+sagrep-rsa/patch49029.py
+sagrep-rsa/probe49029/helpers_probe.sa
+sagrep-rsa/probe49029/helpers_probe.sla
+sagrep-rsa/probe49029/p10_combo.sa
+sagrep-rsa/probe49029/p10_combo.sla
+sagrep-rsa/probe49029/p1_argv.sa
+sagrep-rsa/probe49029/p1_argv.sla
+sagrep-rsa/probe49029/p2_fs.sa
+sagrep-rsa/probe49029/p2_fs.sla
+sagrep-rsa/probe49029/p3_stdin.sa
+sagrep-rsa/probe49029/p3_stdin.sla
+sagrep-rsa/probe49029/p3b_stdin.sa
+sagrep-rsa/probe49029/p3b_stdin.sla
+sagrep-rsa/probe49029/p3c_stdin.sa
+sagrep-rsa/probe49029/p3c_stdin.sla
+sagrep-rsa/probe49029/p4_mut.sla
+sagrep-rsa/probe49029/p4b_mut.sla
+sagrep-rsa/probe49029/p4c_mut.sa
+sagrep-rsa/probe49029/p4c_mut.sla
+sagrep-rsa/probe49029/p5_argc.sa
+sagrep-rsa/probe49029/p5_argc.sla
+sagrep-rsa/probe49029/p6_fserr.sa
+sagrep-rsa/probe49029/p6_fserr.sla
+sagrep-rsa/probe49029/p7_fscap.sa
+sagrep-rsa/probe49029/p7_fscap.sla
+sagrep-rsa/probe49029/p7b_fscap.sa
+sagrep-rsa/probe49029/p7b_fscap.sla
+sagrep-rsa/probe49029/p8_argv.sa
+sagrep-rsa/probe49029/p8_argv.sla
+sagrep-rsa/probe49029/p9_stdin.sa
+sagrep-rsa/probe49029/p9_stdin.sla
+sagrep-rsa/probe49029/p_argc.sla
+sagrep-rsa/probe49029/p_argc2.sla
+sagrep-rsa/probe49029/p_argc3.sla
+sagrep-rsa/probe49029/p_argc4.sla
+sagrep-rsa/probe49029/p_core_env.sa
+sagrep-rsa/probe49029/p_core_env.sla
+sagrep-rsa/probe49029/run_p1.sh
+sagrep-rsa/probe49029/run_p1b.sh
+sagrep-rsa/probe49029/run_p8.sh
+sagrep-rsa/probe49029/t.txt
+sagrep-rsa/probe49029/t_args.sla
+sagrep-rsa/probe49029/t_forsplit.rsa
+sagrep-rsa/probe49029/t_forsplit.sa
+sagrep-rsa/probe49029/t_forsplit.sla
+sagrep-rsa/probe49029/t_idxcall.rsa
+sagrep-rsa/probe49029/t_idxcall.sla
+sagrep-rsa/probe49029/t_idxref.rsa
+sagrep-rsa/probe49029/t_idxref.sla
+sagrep-rsa/probe49029/t_idxstr.rsa
+sagrep-rsa/probe49029/t_idxstr.sla
+sagrep-rsa/probe49029/t_idxstr2.rsa
+sagrep-rsa/probe49029/t_idxstr2.sla
+sagrep-rsa/probe49029/t_idxstr3.rsa
+sagrep-rsa/probe49029/t_push.rsa
+sagrep-rsa/probe49029/t_push.sla
+sagrep-rsa/probe49029/t_split.rsa
+sagrep-rsa/sagrep.rsa
+sagrep-rsa/sagrep.sla
+sagrep-rsa/sagrep_core.rsa
+sagrep-rsa/sagrep_core.sa
+sagrep-rsa/sagrep_core.sla
+sagrep-rsa/text.txt
+
+## submission (muse 49267/49269)
+Same source set submitted to: sarust branch sagrep-rsa-submit-49267 under examples/sagrep-rsa/ (base d4f72c8, rust2asm-argv-fs-stdin IO surface) and sala branch sagrep-rsa-submit-49267 under demos/grep-rsa/ (base fb058a3 main). Tar /media/vdb/ruili/sagrep-rsa-49265.tar.gz was made under 49265 before the 49267 correction and is superseded by these branches.

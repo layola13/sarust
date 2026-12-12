@@ -1,0 +1,131 @@
+@import "sla_std/wrap/env.sla"
+@import "sla_std/str.sla"
+@import "sa_std/string.sa"
+@import "sa_std/io/print.sai"
+@import "sa_std/fmt.sai"
+fn rsa_args_collect() -> Vec<Str> {
+    let buf = sla_env_args_json();
+    let n = sla_env_buffer_len(buf);
+    let owner = EnvBuffer { raw: buf };
+    let view = sla_env_buffer_data(&owner);
+    let bytes: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < n {
+        bytes.push(view[i]);
+        i = i + 1;
+    }
+    let json = str_from_bytes_v(bytes);
+    let args: Vec<Str> = Vec::new();
+    let j: u64 = 0;
+    let jn = str_len(json);
+    while j < jn {
+        let st = str_rune_step(json, j);
+        if st.r == 34 {
+            let __e0 = format("");
+            let cur: Str = Str { ptr: STR_PTR(__e0) as u64, len: STR_LEN(__e0) };
+            j = j + st.w;
+            let done: u64 = 0;
+            while done == 0 {
+                if j >= jn {
+                    done = 1;
+                } else {
+                    let st2 = str_rune_step(json, j);
+                    if st2.r == 92 {
+                        j = j + st2.w;
+                        let st3 = str_rune_step(json, j);
+                        if st3.r == 110 {
+                            cur = str_concat(cur, str_from_rune(10));
+                            j = j + st3.w;
+                        } else if st3.r == 116 {
+                            cur = str_concat(cur, str_from_rune(9));
+                            j = j + st3.w;
+                        } else if st3.r == 114 {
+                            cur = str_concat(cur, str_from_rune(13));
+                            j = j + st3.w;
+                        } else if st3.r == 98 {
+                            cur = str_concat(cur, str_from_rune(8));
+                            j = j + st3.w;
+                        } else if st3.r == 102 {
+                            cur = str_concat(cur, str_from_rune(12));
+                            j = j + st3.w;
+                        } else if st3.r == 117 {
+                            j = j + st3.w;
+                            let cp: i32 = 0;
+                            let k: u64 = 0;
+                            while k < 4 {
+                                let sth = str_rune_step(json, j);
+                                let d: i32 = 0;
+                                if sth.r >= 48 && sth.r <= 57 {
+                                    d = sth.r - 48;
+                                } else if sth.r >= 97 && sth.r <= 102 {
+                                    d = sth.r - 87;
+                                } else if sth.r >= 65 && sth.r <= 70 {
+                                    d = sth.r - 55;
+                                };
+                                cp = cp * 16 + d;
+                                j = j + sth.w;
+                                k = k + 1;
+                            }
+                            if cp >= 55296 && cp <= 56319 {
+                                if j + 1 < jn {
+                                    let s1 = str_rune_step(json, j);
+                                    if s1.r == 92 {
+                                        let s2 = str_rune_step(json, j + 1);
+                                        if s2.r == 117 {
+                                            j = j + 2;
+                                            let lo: i32 = 0;
+                                            let k2: u64 = 0;
+                                            while k2 < 4 {
+                                                let sth2 = str_rune_step(json, j);
+                                                let d2: i32 = 0;
+                                                if sth2.r >= 48 && sth2.r <= 57 {
+                                                    d2 = sth2.r - 48;
+                                                } else if sth2.r >= 97 && sth2.r <= 102 {
+                                                    d2 = sth2.r - 87;
+                                                } else if sth2.r >= 65 && sth2.r <= 70 {
+                                                    d2 = sth2.r - 55;
+                                                };
+                                                lo = lo * 16 + d2;
+                                                j = j + sth2.w;
+                                                k2 = k2 + 1;
+                                            }
+                                            if lo >= 56320 && lo <= 57343 {
+                                                cp = 65536 + (cp - 55296) * 1024 + (lo - 56320);
+                                            };
+                                        };
+                                    };
+                                };
+                            };
+                            cur = str_concat(cur, str_from_rune(cp));
+                        } else {
+                            cur = str_concat(cur, str_from_rune(st3.r));
+                            j = j + st3.w;
+                        };
+                    } else if st2.r == 34 {
+                        j = j + st2.w;
+                        done = 1;
+                    } else {
+                        cur = str_concat(cur, str_from_rune(st2.r));
+                        j = j + st2.w;
+                    };
+                };
+            }
+            args.push(cur);
+        } else {
+            j = j + st.w;
+        };
+    }
+    return args;
+}
+fn main() -> i32 {
+    let args = rsa_args_collect();
+    let total = args.len();
+    println("argc={}", total);
+    let i: u64 = 0;
+    while i < total {
+        println("arg[{}]=", i);
+        str_println(args[i]);
+        i = i + 1;
+    }
+    return 0;
+}

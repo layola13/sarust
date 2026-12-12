@@ -1,0 +1,39 @@
+@import "sla_std/wrap/fs.sla"
+@import "sla_std/str.sla"
+@import "sa_std/string.sa"
+@import "sa_std/io/print.sai"
+@import "sa_std/fmt.sai"
+fn rsa_fs_read_to_string(path: Str) -> Result<Str, i32> {
+    let r = sla_fs_read_to_string(path.ptr as ptr, path.len, 1000000);
+    match r {
+        Ok(b) => {
+            let owner = FsReadBuffer { raw: b.raw };
+            let view = sla_fs_read_buffer_data(&owner);
+            let n = sla_fs_read_buffer_len(b.raw);
+            let bytes: Vec<u8> = Vec::new();
+            let i: u64 = 0;
+            while i < n {
+                bytes.push(view[i]);
+                i = i + 1;
+            }
+            return Ok(str_from_bytes_v(bytes));
+        },
+        Err(e) => {
+            return Err(e);
+        },
+    };
+}
+fn main() -> i32 {
+    let p: Str = Str { ptr: STR_PTR("/media/vdb/ruili/sagrep-rsa/probe49029/big.txt") as u64, len: STR_LEN("/media/vdb/ruili/sagrep-rsa/probe49029/big.txt") };
+    let r = rsa_fs_read_to_string(p);
+    match r {
+        Ok(s) => {
+            println("ok len={}", str_len(s));
+            return 0;
+        },
+        Err(e) => {
+            println("err={}", e);
+            return 2;
+        },
+    };
+}

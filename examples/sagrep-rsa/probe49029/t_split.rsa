@@ -1,0 +1,16 @@
+fn scan(text: String) -> i64 {
+    let lines = text.split("\n");
+    let mut hits: i64 = 0;
+    for i in 0..lines.len() {
+        let line: &str = &lines[i];
+        if line.contains("needle") {
+            hits = hits + 1;
+        }
+    }
+    return hits;
+}
+fn main() -> i32 {
+    let n = scan(format!("{}", "a needle"));
+    println!("{}", n);
+    return 0;
+}

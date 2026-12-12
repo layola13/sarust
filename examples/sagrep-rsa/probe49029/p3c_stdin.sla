@@ -1,0 +1,33 @@
+@import "sla_std/wrap/io.sla"
+@import "sla_std/str.sla"
+@import "sa_std/string.sa"
+@import "sa_std/io/print.sai"
+@import "sa_std/fmt.sai"
+fn main() -> i32 {
+    let h = sla_io_stdin();
+    let all: Vec<u8> = Vec::new();
+    let buf = [0u8; 64];
+    let done: u64 = 0;
+    while done == 0 {
+        let rd: u64 = 0;
+        let rc = sla_io_read(h, &buf[0], 64, &rd);
+        println("rc={} rd={}", rc, rd);
+        if rc != 0 {
+            return 3;
+        };
+        if rd == 0 {
+            done = 1;
+        } else {
+            let i: u64 = 0;
+            while i < rd {
+                all.push(buf[i]);
+                i = i + 1;
+            }
+        };
+    }
+    let total = all.len();
+    println("total={}", total);
+    let s = str_from_bytes_v(all);
+    str_println(s);
+    return 0;
+}

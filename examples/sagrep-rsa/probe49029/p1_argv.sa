@@ -1,0 +1,289 @@
+@import "sa_std/env.sai"
+@import "sa_std/string.sa"
+@import "sa_std/string/string/string.sai"
+@import "sa_std/io/io.sai"
+@import "sa_std/fmt/fmt.sai"
+@import "sa_std/string.sa"
+@import "sa_std/string/string/string.sai"
+@import "sa_std/io/io.sai"
+@import "sa_std/fmt/fmt.sai"
+@import "sa_std/string.sa"
+@import "sa_std/string/string/string.sai"
+@import "sa_std/io/io.sai"
+@import "sa_std/fmt/fmt.sai"
+@import "sa_std/string.sa"
+@import "sa_std/string/string/string.sai"
+@import "sa_std/io/io.sai"
+@import "sa_std/fmt/fmt.sai"
+@import "sa_std/string.sa"
+@import "sa_std/string.sa"
+@import "sa_std/string_format.sa"
+
+[MACRO] SLA_ARRAY_FILL_U8 %array_ptr, %value, %length
+    call @sa_mem_set(&%array_ptr, %value, %length)
+[END_MACRO]
+@import "sa_std/vec.sa"
+@const SLA_FNPTR_VT_sla_env_args_json = vtable { call = @sla__sla_env_args_json }
+@const SLA_FNPTR_VT_sla_env_buffer_data = vtable { call = @sla__sla_env_buffer_data }
+@const SLA_FNPTR_VT_sla_env_buffer_len = vtable { call = @sla__sla_env_buffer_len }
+@const SLA_FNPTR_VT_str_len = vtable { call = @sla__str_len }
+@const SLA_FNPTR_VT_str_from_bytes = vtable { call = @sla__str_from_bytes }
+@const SLA_FNPTR_VT_str_from_bytes_v = vtable { call = @sla__str_from_bytes_v }
+@const SLA_FNPTR_VT_str_print = vtable { call = @sla__str_print }
+@const SLA_FNPTR_VT_str_println = vtable { call = @sla__str_println }
+@const SLA_FNPTR_VT_main = vtable { call = @main }
+@sla__sla_env_args_json() -> u64:
+L_ENTRY:
+    tmp_0 = call @sa_env_args_json()
+    return tmp_0
+
+@sla__sla_env_buffer_data(&buffer: ptr) -> &ptr:
+L_ENTRY:
+    tmp_1 = load buffer+0 as u64
+    tmp_2 = call @sa_env_buffer_data(tmp_1)
+    !tmp_1
+    tmp_3 = load buffer+0 as u64
+    tmp_4 = call @sa_env_buffer_len(tmp_3)
+    !tmp_3
+    tmp_5 = alloc Slice_SIZE
+    EXPAND SLICE_NEW tmp_5, tmp_2, tmp_4
+    !tmp_2
+    !tmp_4
+    !buffer
+    return tmp_5
+
+@sla__sla_env_buffer_len(buffer: u64) -> u64:
+L_ENTRY:
+    tmp_6 = call @sa_env_buffer_len(buffer)
+    !buffer
+    return tmp_6
+
+@sla__str_len(^s: ptr) -> u64:
+L_ENTRY:
+    tmp_7 = load s+8 as u64
+    !s
+    return tmp_7
+
+@sla__str_from_bytes(p: u64, n: u64) -> ptr:
+L_ENTRY:
+    tmp_8 = add p, 0
+    tmp_9 = tmp_8 as ptr
+    tmp_10 = call @sa_string_from_bytes(tmp_9, n)
+    !tmp_9
+    h = tmp_10
+    tmp_11 = call @sa_fmt_buffer_data(h)
+    d = tmp_11
+    tmp_12 = call @sa_fmt_buffer_len(h)
+    l = tmp_12
+    tmp_13 = alloc 16
+    tmp_14 = ptr_add d, 0
+    tmp_15 = tmp_14 as u64
+    store tmp_13+0, tmp_15 as u64
+    !tmp_15
+    store tmp_13+8, l as u64
+    !h
+    !d
+    !l
+    !p
+    !n
+    return tmp_13
+
+@sla__str_from_bytes_v(^v: ptr) -> ptr:
+L_ENTRY:
+    EXPAND VEC_LEN tmp_16, v
+    tmp_17 = 0
+    tmp_18 = eq tmp_16, tmp_17
+    !tmp_16
+    !tmp_17
+    br tmp_18 -> L_THEN_0, L_ELSE_1
+
+L_THEN_0:
+    !tmp_18
+    tmp_19 = alloc 16
+    tmp_20 = 0
+    store tmp_19+0, tmp_20 as u64
+    !tmp_20
+    tmp_21 = 0
+    store tmp_19+8, tmp_21 as u64
+    !tmp_21
+    EXPAND VEC_FREE v
+    return tmp_19
+L_ELSE_1:
+    !tmp_18
+    jmp L_MERGE_2
+
+L_MERGE_2:
+    tmp_23 = load v+0 as ptr
+    tmp_24 = 0
+    tmp_25 = mul tmp_24, 1
+    tmp_26 = ptr_add tmp_23, tmp_25
+    !tmp_25
+    !tmp_24
+    q = tmp_26
+    tmp_27 = ptr_add q, 0
+    tmp_28 = tmp_27 as u64
+    bp = add tmp_28, 0
+    !tmp_28
+    EXPAND VEC_LEN tmp_29, v
+    tmp_30 = tmp_29 as u64
+    tmp_31 = call @sla__str_from_bytes(bp, tmp_30)
+    !tmp_30
+    !q
+    !tmp_23
+    !bp
+    EXPAND VEC_FREE v
+    return tmp_31
+
+@sla__str_print(^s: ptr):
+L_ENTRY:
+    tmp_32 = load s+0 as u64
+    tmp_33 = tmp_32 as ptr
+    p = add tmp_33, 0
+    !tmp_33
+    tmp_34 = load s+8 as u64
+    call @sa_print_bytes(&p, tmp_34)
+    !tmp_34
+    !p
+    !s
+    return
+
+@sla__str_println(^s: ptr):
+L_ENTRY:
+    tmp_35 = alloc 16
+    tmp_36 = load s+0 as u64
+    store tmp_35+0, tmp_36 as u64
+    !tmp_36
+    tmp_37 = load s+8 as u64
+    store tmp_35+8, tmp_37 as u64
+    !tmp_37
+    call @sla__str_print(^tmp_35)
+    tmp_38 = alloc 16
+    @const SLA_STR_0 = utf8:"\n\0"
+    tmp_41 = 1
+    tmp_40 = stack_alloc Slice_SIZE
+    EXPAND SLICE_NEW tmp_40, &SLA_STR_0, tmp_41
+    !tmp_41
+    EXPAND STR_PTR tmp_39, tmp_40
+    tmp_42 = tmp_39 as u64
+    store tmp_38+0, tmp_42 as u64
+    !tmp_42
+    @const SLA_STR_1 = utf8:"\n\0"
+    tmp_45 = 1
+    tmp_44 = stack_alloc Slice_SIZE
+    EXPAND SLICE_NEW tmp_44, &SLA_STR_1, tmp_45
+    !tmp_45
+    EXPAND STR_LEN tmp_43, tmp_44
+    store tmp_38+8, tmp_43 as u64
+    !tmp_43
+    call @sla__str_print(^tmp_38)
+    !s
+    return
+
+@main() -> i32:
+L_ENTRY:
+    tmp_46 = call @sla__sla_env_args_json()
+    buf = tmp_46
+    tmp_47 = call @sla__sla_env_buffer_len(buf)
+    n = tmp_47
+    owner = alloc 8
+    store owner+0, buf as u64
+    tmp_48 = ptr_add owner, 0
+    tmp_49 = call @sla__sla_env_buffer_data(&tmp_48)
+    !tmp_48
+    view = tmp_49
+    EXPAND VEC_NEW tmp_50
+    bytes = tmp_50
+    tmp_51 = 0
+    i = add tmp_51, 0
+    !tmp_51
+    tmp_52 = load bytes+Vec_ptr as ptr
+    __vec_lift0_ptr = tmp_52
+    tmp_53 = load bytes+Vec_len as u64
+    __vec_lift0_len = tmp_53
+    tmp_54 = load bytes+Vec_cap as u64
+    __vec_lift0_cap = tmp_54
+    jmp L_WHILE_HEAD_3
+
+L_WHILE_HEAD_3:
+    tmp_55 = ult i, n
+    br tmp_55 -> L_WHILE_BODY_4, L_WHILE_COND_FALSE_5
+
+L_WHILE_BODY_4:
+    !tmp_55
+    tmp_56 = load view+Slice_ptr as ptr
+    tmp_57 = mul i, 1
+    tmp_58 = ptr_add tmp_56, tmp_57
+    !tmp_57
+    tmp_59 = load tmp_58+0 as u8
+    !tmp_58
+    !tmp_56
+    tmp_60 = ult __vec_lift0_len, __vec_lift0_cap
+    br tmp_60 -> L_VEC_PUSH_FAST_7, L_VEC_PUSH_SLOW_8
+
+L_VEC_PUSH_FAST_7:
+    !tmp_60
+    tmp_61 = mul __vec_lift0_len, 1
+    tmp_62 = ptr_add __vec_lift0_ptr, tmp_61
+    store tmp_62+0, tmp_59 as u8
+    tmp_63 = 1
+    tmp_64 = add __vec_lift0_len, tmp_63
+    !__vec_lift0_len
+    __vec_lift0_len = add tmp_64, 0
+    !tmp_62
+    !tmp_61
+    !tmp_64
+    !tmp_63
+    jmp L_VEC_PUSH_END_9
+
+L_VEC_PUSH_SLOW_8:
+    !tmp_60
+    store bytes+Vec_len, __vec_lift0_len as u64
+    EXPAND VEC_PUSH bytes, tmp_59, 1
+    tmp_65 = load bytes+Vec_ptr as ptr
+    !__vec_lift0_ptr
+    __vec_lift0_ptr = tmp_65
+    tmp_66 = load bytes+Vec_len as u64
+    !__vec_lift0_len
+    __vec_lift0_len = tmp_66
+    tmp_67 = load bytes+Vec_cap as u64
+    !__vec_lift0_cap
+    __vec_lift0_cap = tmp_67
+    jmp L_VEC_PUSH_END_9
+
+L_VEC_PUSH_END_9:
+    ^tmp_59
+    tmp_68 = 1
+    tmp_69 = add i, tmp_68
+    !tmp_68
+    !i
+    i = tmp_69
+    jmp L_WHILE_HEAD_3
+
+L_WHILE_COND_FALSE_5:
+    !tmp_55
+    jmp L_WHILE_EXIT_6
+
+L_WHILE_EXIT_6:
+    store bytes+Vec_len, __vec_lift0_len as u64
+    !__vec_lift0_len
+    !__vec_lift0_ptr
+    !__vec_lift0_cap
+    tmp_70 = call @sla__str_from_bytes_v(^bytes)
+    s = tmp_70
+    tmp_71 = alloc 16
+    tmp_72 = load s+0 as u64
+    store tmp_71+0, tmp_72 as u64
+    !tmp_72
+    tmp_73 = load s+8 as u64
+    store tmp_71+8, tmp_73 as u64
+    !tmp_73
+    call @sla__str_println(^tmp_71)
+    tmp_74 = 0
+    !buf
+    !n
+    !owner
+    !view
+    !i
+    !s
+    return tmp_74
+

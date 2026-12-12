@@ -1,0 +1,9 @@
+@import "sla_std/wrap/env.sla"
+@import "sla_std/str.sla"
+fn main() -> i32 {
+    let buf = sla_env_args_json();
+    let n = sla_env_buffer_len(buf);
+    let s = str_from_bytes_v(sla_env_buffer_data(&EnvBuffer { raw: buf }));
+    str_println(s);
+    return 0;
+}

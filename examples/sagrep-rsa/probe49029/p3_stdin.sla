@@ -1,0 +1,35 @@
+@import "sla_std/wrap/io.sla"
+@import "sla_std/str.sla"
+@import "sa_std/string.sa"
+@import "sa_std/io/print.sai"
+@import "sa_std/fmt.sai"
+fn main() -> i32 {
+    let h = sla_io_stdin();
+    let n: u64 = 0;
+    while n < 10 {
+        let bufh: u64 = 0;
+        let rc = sla_io_read_line(h, 1024, &bufh);
+        println("rc={} bufh={}", rc, bufh);
+        if rc != 0 {
+            return 3;
+        };
+        if bufh == 0 {
+            println("eof");
+            return 0;
+        };
+        let owner = IoBuffer { raw: bufh as ptr };
+        let view = sla_io_buffer_data(&owner);
+        let len = sla_io_buffer_len(bufh);
+        println("len={}", len);
+        let bytes: Vec<u8> = Vec::new();
+        let i: u64 = 0;
+        while i < len {
+            bytes.push(view[i]);
+            i = i + 1;
+        }
+        let s = str_from_bytes_v(bytes);
+        str_println(s);
+        n = n + 1;
+    }
+    return 0;
+}

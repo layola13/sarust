@@ -25,10 +25,20 @@
 // in the C locale GNU folds ASCII only, matching this. Binary
 // detection and printed lines always use the original text.
 //
+// Batch output (muse 49623): matching lines go through a
+// std::io::BufWriter over stdout (write!/writeln! + explicit
+// flush before any other print or return), instead of one
+// println! per line. Bytes and order are unchanged; the writer
+// is created per scan/list_dir call, so no output is buffered
+// across files or across a recursive descent (list_dir flushes
+// before recursing).
+//
 // Known gaps (recorded, not hidden):
 // - eprintln! has no SLA form yet, so diagnostics go to stdout.
 // - The runtime args JSON drops empty-string argv entries, so an
 //   empty pattern cannot reach this program.
+
+use std::io::Write;
 
 fn id_str(s: String) -> String {
     return s;
@@ -199,21 +209,23 @@ fn scan_folded(
     }
     let mut next_hit: i64 = pop_hit(&mut rev);
     let mut ln2: i64 = 0;
+    let mut out = std::io::BufWriter::new(std::io::stdout());
     for oline in text.split("\n") {
         ln2 = ln2 + 1;
         if ln2 == next_hit {
             if show_prefix && show_numbers {
-                println!("{}:{}:{}", name, ln2, oline);
+                writeln!(out, "{}:{}:{}", name, ln2, oline);
             } else if show_prefix {
-                println!("{}:{}", name, oline);
+                writeln!(out, "{}:{}", name, oline);
             } else if show_numbers {
-                println!("{}:{}", ln2, oline);
+                writeln!(out, "{}:{}", ln2, oline);
             } else {
-                println!("{}", oline);
+                writeln!(out, "{}", oline);
             }
             next_hit = pop_hit(&mut rev);
         }
     }
+    out.flush();
     return hits;
 }
 
@@ -244,23 +256,25 @@ fn scan(
     let binary: bool = text.contains("\0");
     let mut hits: i64 = 0;
     let mut lineno: i64 = 0;
+    let mut out = std::io::BufWriter::new(std::io::stdout());
     for line in text.split("\n") {
         lineno = lineno + 1;
         if line_matches(line, pattern, ignore_case) {
             hits = hits + 1;
             if !count_only && !list_only && !binary {
                 if show_prefix && show_numbers {
-                    println!("{}:{}:{}", name, lineno, line);
+                    writeln!(out, "{}:{}:{}", name, lineno, line);
                 } else if show_prefix {
-                    println!("{}:{}", name, line);
+                    writeln!(out, "{}:{}", name, line);
                 } else if show_numbers {
-                    println!("{}:{}", lineno, line);
+                    writeln!(out, "{}:{}", lineno, line);
                 } else {
-                    println!("{}", line);
+                    writeln!(out, "{}", line);
                 }
             }
         }
     }
+    out.flush();
     if list_only {
         if hits > 0 {
             println!("{}", name);
@@ -602,19 +616,25 @@ fn list_dir(dir: String, err: &mut i64) -> i64 {
     match std::fs::read_dir(dir2) {
         Ok(entries) => {
             let mut n: i64 = 0;
+            let mut out = std::io::BufWriter::new(std::io::stdout());
             for e in entries {
                 let entry_name = e.file_name();
                 if is_hidden_name(&entry_name) {
                     // rg --files skips hidden files and does not
                     // descend into hidden directories.
                 } else if e.is_dir() {
+                    // Flush before recursing: the child writes
+                    // through its own writer, and readdir order
+                    // must be preserved byte for byte.
+                    out.flush();
                     let p = e.path();
                     n = n + list_dir(p, err);
                 } else if e.is_file() {
-                    println!("{}", e.path());
+                    writeln!(out, "{}", e.path());
                     n = n + 1;
                 }
             }
+            out.flush();
             return n;
         },
         Err(e) => {

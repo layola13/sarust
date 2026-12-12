@@ -122,3 +122,12 @@ refreshed: 2026-12-12 13:48:37 CST on 25027, source dir /media/vdb/ruili/sagrep-
 - driver branch on sarust remote: rust2asm-perf-49557 f33845d36864d29ea7e9a96163d5a538df3be4a1 (ls-remote verified); lib 538/538
 - current readings per RESULT-49557.md: match15 15/15 + recursive 9/9 + -i 13/15 (2 registered DIFF) + prefix 14/14 + --files 9/9; -i 100MB output 9.605s within 30s (rg 0.375s, 25.6x), plain 100MB -c 3.029s, plain output 8.356s; still slower than rg
 - excluded as before: corpora, binaries, *.o, caches
+
+## refresh6 (muse 49623)
+refreshed: 2026-12-12 14:49:59 CST on 25027, source dir /media/vdb/ruili/sagrep-rsa
+- sagrep.rsa replaced (batch output via BufWriter): 883 lines, md5 4a060abee6306ae481512cb081382e00
+- sagrep.sla replaced with emitted SLA from rust2asm-batch-output-49623 3059626728a96b40d5600cf346a4481924473e5e (BufWriter/write!/writeln!/flush surface): 1034 lines, md5 c1b02e8d9673bce095d859438d92f036
+- RESULT-49623.md added: 161 lines, md5 af823162b7c43551c1c24dfdc07f61c5 (batch-output surface record: push_str accumulation is quadratic, per-line println double-format, SLA fmt integer ~14us/call; BufWriter piece-wise append fix)
+- driver branch on sarust remote: rust2asm-batch-output-49623 3059626728a96b40d5600cf346a4481924473e5e (ls-remote verified); lib 543/543
+- current readings per RESULT-49623.md: match15 15/15 + recursive 9/9 + -i 13/15 (2 registered DIFF) + prefix 14/14 + --files 8/8 + nonexistent rc2; 100MB plain output 3.903s (rg 0.220s, 17.7x), -i output 6.139s (rg 0.368s, 16.7x), plain -n 3.782s (rg 0.368s, 10.3x); still slower than rg
+- excluded as before: corpora, binaries, *.o, caches

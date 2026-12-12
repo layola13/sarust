@@ -149,6 +149,61 @@ fn rsa_fs_read_to_string(path: Str) -> Result<Str, i32> {
     };
 }
 
+struct RsaDirEntry {
+    path: Str,
+    name: Str,
+    kind: u32,
+}
+
+fn rsa_fs_read_dir(path: Str) -> Result<Vec<RsaDirEntry>, i32> {
+    let r = sla_fs_read_dir_entries(path.ptr as ptr, path.len, 1000000);
+    match r {
+        Ok(es) => {
+            let out: Vec<RsaDirEntry> = Vec::new();
+            let n = sla_fs_dir_entries_len(es.raw);
+            let slash: Str = Str { ptr: STR_PTR("/") as u64, len: STR_LEN("/") };
+            let last_r: i32 = 0;
+            let ri: u64 = 0;
+            while ri < path.len {
+                let st = str_rune_step(path, ri);
+                last_r = st.r;
+                ri = ri + st.w;
+            }
+            let joined: Str = Str { ptr: path.ptr, len: path.len };
+            if path.len > 0 && last_r != 47 {
+                joined = str_concat(Str { ptr: path.ptr, len: path.len }, slash);
+            };
+            let i: u64 = 0;
+            while i < n {
+                let cell = [0u64; 4];
+                let rc = sla_std_fs_dir_entries_get(es.raw, i, &cell[0]);
+                if rc == 0 {
+                    let owner = FsDirEntry { raw: cell[0] };
+                    let view = sla_fs_dir_entry_name_ptr(&owner);
+                    let nl = sla_fs_dir_entry_name_len(cell[0]);
+                    let bytes: Vec<u8> = Vec::new();
+                    let j: u64 = 0;
+                    while j < nl {
+                        bytes.push(view[j]);
+                        j = j + 1;
+                    }
+                    let name = str_from_bytes_v(bytes);
+                    let name2: Str = Str { ptr: name.ptr, len: name.len };
+                    let jcopy: Str = Str { ptr: joined.ptr, len: joined.len };
+                    let full = str_concat(jcopy, name2);
+                    let kind = sla_fs_dir_entry_kind(cell[0]);
+                    out.push(RsaDirEntry { path: full, name: name, kind: kind });
+                };
+                i = i + 1;
+            }
+            return Ok(out);
+        },
+        Err(e) => {
+            return Err(e);
+        },
+    };
+}
+
 fn rsa_stdin_read_to_string() -> Result<Str, i32> {
     let h = sla_io_stdin();
     let all: Vec<u8> = Vec::new();
@@ -179,22 +234,16 @@ fn rsa_stdin_read_to_string() -> Result<Str, i32> {
 
 fn rsa_str_split_collect(s: Str, sep: Str) -> Vec<Str> {
     let parts: Vec<Str> = Vec::new();
-    let __split_view_0 = format("");
-    let cur: Str = Str { ptr: STR_PTR(__split_view_0) as u64, len: STR_LEN(__split_view_0) };
-    let __split_idx: u64 = 0;
-    while __split_idx < str_len(s) {
-        let __split_st = str_rune_step(s, __split_idx);
-        let c = str_from_rune(__split_st.r);
-        if (str_equal(c, sep)) {
-            parts.push(cur);
-            let __split_view_1 = format("");
-            cur = Str { ptr: STR_PTR(__split_view_1) as u64, len: STR_LEN(__split_view_1) };
-        } else {
-            cur = str_concat(cur, c);
+    let start: u64 = 0;
+    while true {
+        let idx = sla_string_index_of(s.ptr as ptr, s.len, sep.ptr as ptr, sep.len, start);
+        if idx < 0 {
+            parts.push(str_slice(s, start, s.len));
+            return parts;
         };
-        __split_idx = __split_idx + __split_st.w;
+        parts.push(str_slice(s, start, idx as u64));
+        start = idx as u64 + sep.len;
     }
-    parts.push(cur);
     return parts;
 }
 
@@ -374,6 +423,134 @@ id_str(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_2)) as u64, len: STR_LEN(
     return scan_result(rsa_fs_read_to_string(path2), pattern, name, show_prefix, show_numbers, count_only, list_only, ignore_case);
 }
 
+fn bump_err(err: &i64) -> i32 {
+    *err = (*err + 1);
+    return 0;
+}
+
+fn scan_dir(dir: Str, pattern: Str, show_numbers: bool, count_only: bool, list_only: bool, ignore_case: bool, err: &i64) -> i64 {
+    let name_box: Vec<Str> = Vec::new();
+    dup_into(dir, &name_box);
+    let name: Str = match name_box.pop() {
+    Some(nm) => { nm },
+    None => { let __s05_view_0 = format("{}", "");
+id_str(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_0)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_0)) }) },
+};
+    let dir2: Str = match name_box.pop() {
+    Some(m) => { m },
+    None => { let __s05_view_1 = format("{}", "");
+id_str(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_1)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_1)) }) },
+};
+    match rsa_fs_read_dir(dir2) {
+    Ok(entries) => { let hits: i64 = 0;
+for __m3_e_idx in 0..len(entries) {
+    let e = entries[__m3_e_idx];
+    if (e.kind == 2) {
+        let p = format("{}", e.path);
+        hits = (hits + scan_dir(Str { ptr: STR_PTR(STRING_BUF_AS_STR(p)) as u64, len: STR_LEN(STRING_BUF_AS_STR(p)) }, pattern, show_numbers, count_only, list_only, ignore_case, err));
+    } else if (e.kind == 1) {
+        let p = format("{}", e.path);
+        let h: i64 = scan_file(Str { ptr: STR_PTR(STRING_BUF_AS_STR(p)) as u64, len: STR_LEN(STRING_BUF_AS_STR(p)) }, pattern, true, show_numbers, count_only, list_only, ignore_case);
+        if (h < 0) {
+            bump_err(err);
+        } else {
+            hits = (hits + h);
+        };
+    };
+}
+return hits;
+},
+    Err(e) => { println("{}", format("sagrep: {}: error {}", name, e));
+bump_err(err);
+return (0 as i64);
+},
+};
+    return 0;
+}
+
+fn scan_operand(path: Str, pattern: Str, show_numbers: bool, count_only: bool, list_only: bool, ignore_case: bool, err: &i64) -> i64 {
+    let name_box: Vec<Str> = Vec::new();
+    dup_into(path, &name_box);
+    let probe: Str = match name_box.pop() {
+    Some(nm) => { nm },
+    None => { let __s05_view_0 = format("{}", "");
+id_str(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_0)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_0)) }) },
+};
+    let path2: Str = match name_box.pop() {
+    Some(m) => { m },
+    None => { let __s05_view_1 = format("{}", "");
+id_str(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_1)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_1)) }) },
+};
+    match rsa_fs_read_dir(probe) {
+    Ok(entries) => { let hits: i64 = 0;
+for __m3_e_idx in 0..len(entries) {
+    let e = entries[__m3_e_idx];
+    if (e.kind == 2) {
+        let p = format("{}", e.path);
+        hits = (hits + scan_dir(Str { ptr: STR_PTR(STRING_BUF_AS_STR(p)) as u64, len: STR_LEN(STRING_BUF_AS_STR(p)) }, pattern, show_numbers, count_only, list_only, ignore_case, err));
+    } else if (e.kind == 1) {
+        let p = format("{}", e.path);
+        let h: i64 = scan_file(Str { ptr: STR_PTR(STRING_BUF_AS_STR(p)) as u64, len: STR_LEN(STRING_BUF_AS_STR(p)) }, pattern, true, show_numbers, count_only, list_only, ignore_case);
+        if (h < 0) {
+            bump_err(err);
+        } else {
+            hits = (hits + h);
+        };
+    };
+}
+return hits;
+},
+    Err(e) => { return scan_file(path2, pattern, false, show_numbers, count_only, list_only, ignore_case);
+},
+};
+    return 0;
+}
+
+fn list_dir(dir: Str, err: &i64) -> i64 {
+    let name_box: Vec<Str> = Vec::new();
+    dup_into(dir, &name_box);
+    let name: Str = match name_box.pop() {
+    Some(nm) => { nm },
+    None => { let __s05_view_0 = format("{}", "");
+id_str(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_0)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_0)) }) },
+};
+    let dir2: Str = match name_box.pop() {
+    Some(m) => { m },
+    None => { let __s05_view_1 = format("{}", "");
+id_str(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_1)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_1)) }) },
+};
+    match rsa_fs_read_dir(dir2) {
+    Ok(entries) => { let n: i64 = 0;
+for __m3_e_idx in 0..len(entries) {
+    let e = entries[__m3_e_idx];
+    if (e.kind == 2) {
+        let p = format("{}", e.path);
+        n = (n + list_dir(Str { ptr: STR_PTR(STRING_BUF_AS_STR(p)) as u64, len: STR_LEN(STRING_BUF_AS_STR(p)) }, err));
+    } else if (e.kind == 1) {
+        println("{}", format("{}", format("{}", e.path)));
+        n = (n + 1);
+    };
+}
+return n;
+},
+    Err(e) => { println("{}", format("sagrep: {}: error {}", name, e));
+bump_err(err);
+return (0 as i64);
+},
+};
+    return 0;
+}
+
+fn scan_operand_one(frev: &Vec<Str>, pattern: Str, show_numbers: bool, count_only: bool, list_only: bool, ignore_case: bool, err: &i64) -> i64 {
+    match frev.pop() {
+    Some(opath) => { return scan_operand(opath, pattern, show_numbers, count_only, list_only, ignore_case, err);
+},
+    None => { return (-(1 as i64));
+},
+};
+    return 0;
+}
+
 fn move_one(from: &Vec<Str>, to: &Vec<Str>) -> i32 {
     match from.pop() {
     Some(x) => { to.push(x);
@@ -424,25 +601,39 @@ fn main() -> i32 {
             return usage();
         };
     }
-    if ((state & 32) != 0) {
-        println("{}", format("sagrep: --files needs a directory-listing surface (not in the muse 49029 IO slice)"));
-        return 2;
-    };
     if ((state & 8) != 0) {
         println("{}", format("sagrep: -i has no folding path yet (recorded gap)"));
         return 2;
     };
-    if ((state & 16) != 0) {
-        println("{}", format("sagrep: -r needs a directory-listing surface (not in the muse 49029 IO slice)"));
-        return 2;
+    if ((state & 32) != 0) {
+        if ((state & 128) == 0) {
+            return usage();
+        };
+        if (files.len() > 0) {
+            return usage();
+        };
+        let dir_files: Str = match pattern_box.pop() {
+    Some(d) => { d },
+    None => { let __s05_view_0 = format("{}", "");
+id_str(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_0)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_0)) }) },
+};
+        let err_files: i64 = 0;
+        let n_files: i64 = list_dir(dir_files, &err_files);
+        if (err_files > 0) {
+            return 2;
+        };
+        if (n_files > 0) {
+            return 0;
+        };
+        return 1;
     };
     if ((state & 128) == 0) {
         return usage();
     };
     let pattern: Str = match pattern_box.pop() {
     Some(p) => { p },
-    None => { let __s05_view_0 = format("{}", "");
-id_str(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_0)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_0)) }) },
+    None => { let __s05_view_1 = format("{}", "");
+id_str(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_1)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_1)) }) },
 };
     let pattern_raw = format("{}", pattern);
     if (str_len(Str { ptr: STR_PTR(STRING_BUF_AS_STR(pattern_raw)) as u64, len: STR_LEN(STRING_BUF_AS_STR(pattern_raw)) }) == 0) {
@@ -453,28 +644,49 @@ id_str(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_0)) as u64, len: STR_LEN(
     let count_only: bool = ((state & 2) != 0);
     let list_only: bool = ((state & 4) != 0);
     let ignore_case: bool = ((state & 8) != 0);
+    if (if (files.len() == 0) { ((state & 16) != 0) } else { false }) {
+        let __s05_view_2 = format("{}", ".");
+        files.push(id_str(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_2)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_2)) }));
+    };
     let total_hits: i64 = 0;
     let had_error: bool = false;
     if (files.len() == 0) {
-        let __s05_view_1 = format("{}", "(standard input)");
-        let h: i64 = scan_result(rsa_stdin_read_to_string(), Str { ptr: STR_PTR(STRING_BUF_AS_STR(pattern_raw)) as u64, len: STR_LEN(STRING_BUF_AS_STR(pattern_raw)) }, Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_1)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_1)) }, false, show_numbers, count_only, list_only, ignore_case);
-        if (h < 0) {
+        let __s05_view_3 = format("{}", "(standard input)");
+        let h_stdin: i64 = scan_result(rsa_stdin_read_to_string(), Str { ptr: STR_PTR(STRING_BUF_AS_STR(pattern_raw)) as u64, len: STR_LEN(STRING_BUF_AS_STR(pattern_raw)) }, Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_3)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_3)) }, false, show_numbers, count_only, list_only, ignore_case);
+        if (h_stdin < 0) {
             had_error = true;
         } else {
-            total_hits = (total_hits + h);
+            total_hits = (total_hits + h_stdin);
+        };
+    } else if ((state & 16) != 0) {
+        let err_rec: i64 = 0;
+        let frev_rec: Vec<Str> = Vec::new();
+        while (files.len() > 0) {
+            move_one(&files, &frev_rec);
+        }
+        while (frev_rec.len() > 0) {
+            let h_rec: i64 = scan_operand_one(&frev_rec, Str { ptr: STR_PTR(STRING_BUF_AS_STR(pattern_raw)) as u64, len: STR_LEN(STRING_BUF_AS_STR(pattern_raw)) }, show_numbers, count_only, list_only, ignore_case, &err_rec);
+            if (h_rec < 0) {
+                had_error = true;
+            } else {
+                total_hits = (total_hits + h_rec);
+            };
+        }
+        if (err_rec > 0) {
+            had_error = true;
         };
     } else {
         let show_prefix: bool = (files.len() > 1);
-        let frev: Vec<Str> = Vec::new();
+        let frev_norm: Vec<Str> = Vec::new();
         while (files.len() > 0) {
-            move_one(&files, &frev);
+            move_one(&files, &frev_norm);
         }
-        while (frev.len() > 0) {
-            let h: i64 = scan_one(&frev, Str { ptr: STR_PTR(STRING_BUF_AS_STR(pattern_raw)) as u64, len: STR_LEN(STRING_BUF_AS_STR(pattern_raw)) }, show_prefix, show_numbers, count_only, list_only, ignore_case);
-            if (h < 0) {
+        while (frev_norm.len() > 0) {
+            let h_norm: i64 = scan_one(&frev_norm, Str { ptr: STR_PTR(STRING_BUF_AS_STR(pattern_raw)) as u64, len: STR_LEN(STRING_BUF_AS_STR(pattern_raw)) }, show_prefix, show_numbers, count_only, list_only, ignore_case);
+            if (h_norm < 0) {
                 had_error = true;
             } else {
-                total_hits = (total_hits + h);
+                total_hits = (total_hits + h_norm);
             };
         }
     };

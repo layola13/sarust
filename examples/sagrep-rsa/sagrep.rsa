@@ -3,13 +3,17 @@
 // IO surface (muse 49029): std::env::args().collect(),
 // std::fs::read_to_string(path),
 // std::io::read_to_string(std::io::stdin()).
+// read_dir surface (muse 49323): std::fs::read_dir(path) ->
+// Result<Vec<DirEntry>, i32> (eager; entry .path()/.file_name()/
+// .is_dir()/.is_file()), backing -r and --files below. Symlink
+// entries are skipped in recursion (GNU grep -r follows only
+// command-line symlinks); hidden files are included (GNU -r
+// does; rg --files would skip them -- recorded difference).
 // Errors are i32 SA_STD_ERR codes (10 = PERMISSION_DENIED when no
 // host policy context allows the read).
 //
 // Known gaps (recorded, not hidden):
 // - eprintln! has no SLA form yet, so diagnostics go to stdout.
-// - -r / --files need a directory-listing surface (read_dir),
-//   which is not in the 49029 slice; they fail loudly, exit 2.
 // - The runtime args JSON drops empty-string argv entries, so an
 //   empty pattern cannot reach this program.
 
@@ -233,6 +237,213 @@ fn scan_file(
     );
 }
 
+fn bump_err(err: &mut i64) {
+    *err = *err + 1;
+}
+
+// Recursive scan (muse 49323): depth-first in read_dir (readdir)
+// order, matching GNU grep -r traversal order on this filesystem.
+// Errors bump *err and print the same diagnostic shape as
+// scan_result; the return value is total matching lines.
+fn scan_dir(
+    dir: String,
+    pattern: &str,
+    show_numbers: bool,
+    count_only: bool,
+    list_only: bool,
+    ignore_case: bool,
+    err: &mut i64,
+) -> i64 {
+    let mut name_box: Vec<String> = Vec::new();
+    dup_into(dir, &mut name_box);
+    let name: String = match name_box.pop() {
+        Some(nm) => nm,
+        None => id_str(format!("{}", "")),
+    };
+    let dir2: String = match name_box.pop() {
+        Some(m) => m,
+        None => id_str(format!("{}", "")),
+    };
+    match std::fs::read_dir(dir2) {
+        Ok(entries) => {
+            let mut hits: i64 = 0;
+            for e in entries {
+                if e.is_dir() {
+                    let p = e.path();
+                    hits = hits
+                        + scan_dir(
+                            p,
+                            pattern,
+                            show_numbers,
+                            count_only,
+                            list_only,
+                            ignore_case,
+                            err,
+                        );
+                } else if e.is_file() {
+                    let p = e.path();
+                    let h: i64 = scan_file(
+                        p,
+                        pattern,
+                        true,
+                        show_numbers,
+                        count_only,
+                        list_only,
+                        ignore_case,
+                    );
+                    if h < 0 {
+                        bump_err(err);
+                    } else {
+                        hits = hits + h;
+                    }
+                }
+            }
+            return hits;
+        },
+        Err(e) => {
+            println!("sagrep: {}: error {}", name, e);
+            bump_err(err);
+            return 0 as i64;
+        },
+    }
+}
+
+// One -r operand: a directory recurses, anything else (regular
+// file, missing path, "-") goes through scan_file, which prints
+// the read diagnostic for missing paths. read_dir success is the
+// directory test (no metadata surface in the subset yet), so a
+// command-line symlink to a directory recurses like GNU -r.
+fn scan_operand(
+    path: String,
+    pattern: &str,
+    show_numbers: bool,
+    count_only: bool,
+    list_only: bool,
+    ignore_case: bool,
+    err: &mut i64,
+) -> i64 {
+    let mut name_box: Vec<String> = Vec::new();
+    dup_into(path, &mut name_box);
+    let probe: String = match name_box.pop() {
+        Some(nm) => nm,
+        None => id_str(format!("{}", "")),
+    };
+    let path2: String = match name_box.pop() {
+        Some(m) => m,
+        None => id_str(format!("{}", "")),
+    };
+    match std::fs::read_dir(probe) {
+        Ok(entries) => {
+            let mut hits: i64 = 0;
+            for e in entries {
+                if e.is_dir() {
+                    let p = e.path();
+                    hits = hits
+                        + scan_dir(
+                            p,
+                            pattern,
+                            show_numbers,
+                            count_only,
+                            list_only,
+                            ignore_case,
+                            err,
+                        );
+                } else if e.is_file() {
+                    let p = e.path();
+                    let h: i64 = scan_file(
+                        p,
+                        pattern,
+                        true,
+                        show_numbers,
+                        count_only,
+                        list_only,
+                        ignore_case,
+                    );
+                    if h < 0 {
+                        bump_err(err);
+                    } else {
+                        hits = hits + h;
+                    }
+                }
+            }
+            return hits;
+        },
+        Err(e) => {
+            return scan_file(
+                path2,
+                pattern,
+                false,
+                show_numbers,
+                count_only,
+                list_only,
+                ignore_case,
+            );
+        },
+    }
+}
+
+// --files listing (muse 49323): print every regular file under
+// dir, depth-first in readdir order; returns the count printed.
+fn list_dir(dir: String, err: &mut i64) -> i64 {
+    let mut name_box: Vec<String> = Vec::new();
+    dup_into(dir, &mut name_box);
+    let name: String = match name_box.pop() {
+        Some(nm) => nm,
+        None => id_str(format!("{}", "")),
+    };
+    let dir2: String = match name_box.pop() {
+        Some(m) => m,
+        None => id_str(format!("{}", "")),
+    };
+    match std::fs::read_dir(dir2) {
+        Ok(entries) => {
+            let mut n: i64 = 0;
+            for e in entries {
+                if e.is_dir() {
+                    let p = e.path();
+                    n = n + list_dir(p, err);
+                } else if e.is_file() {
+                    println!("{}", e.path());
+                    n = n + 1;
+                }
+            }
+            return n;
+        },
+        Err(e) => {
+            println!("sagrep: {}: error {}", name, e);
+            bump_err(err);
+            return 0 as i64;
+        },
+    }
+}
+
+fn scan_operand_one(
+    frev: &mut Vec<String>,
+    pattern: &str,
+    show_numbers: bool,
+    count_only: bool,
+    list_only: bool,
+    ignore_case: bool,
+    err: &mut i64,
+) -> i64 {
+    match frev.pop() {
+        Some(opath) => {
+            return scan_operand(
+                opath,
+                pattern,
+                show_numbers,
+                count_only,
+                list_only,
+                ignore_case,
+                err,
+            );
+        },
+        None => {
+            return -1 as i64;
+        },
+    }
+}
+
 fn move_one(from: &mut Vec<String>, to: &mut Vec<String>) {
     match from.pop() {
         Some(x) => {
@@ -311,17 +522,32 @@ fn main() -> i32 {
             return usage();
         }
     }
-    if (state & 32) != 0 {
-        println!("sagrep: --files needs a directory-listing surface (not in the muse 49029 IO slice)");
-        return 2;
-    }
     if (state & 8) != 0 {
         println!("sagrep: -i has no folding path yet (recorded gap)");
         return 2;
     }
-    if (state & 16) != 0 {
-        println!("sagrep: -r needs a directory-listing surface (not in the muse 49029 IO slice)");
-        return 2;
+    if (state & 32) != 0 {
+        // --files DIR: the first operand is the directory; extra
+        // operands are a usage error in this form.
+        if state & 128 == 0 {
+            return usage();
+        }
+        if files.len() > 0 {
+            return usage();
+        }
+        let dir_files: String = match pattern_box.pop() {
+            Some(d) => d,
+            None => id_str(format!("{}", "")),
+        };
+        let mut err_files: i64 = 0;
+        let n_files: i64 = list_dir(dir_files, &mut err_files);
+        if err_files > 0 {
+            return 2;
+        }
+        if n_files > 0 {
+            return 0;
+        }
+        return 1;
     }
     if state & 128 == 0 {
         return usage();
@@ -339,10 +565,13 @@ fn main() -> i32 {
     let count_only: bool = (state & 2) != 0;
     let list_only: bool = (state & 4) != 0;
     let ignore_case: bool = (state & 8) != 0;
+    if files.len() == 0 && (state & 16) != 0 {
+        files.push(id_str(format!("{}", ".")));
+    }
     let mut total_hits: i64 = 0;
     let mut had_error: bool = false;
     if files.len() == 0 {
-        let h: i64 = scan_result(
+        let h_stdin: i64 = scan_result(
             std::io::read_to_string(std::io::stdin()),
             &pattern_raw,
             format!("{}", "(standard input)"),
@@ -352,20 +581,45 @@ fn main() -> i32 {
             list_only,
             ignore_case,
         );
-        if h < 0 {
+        if h_stdin < 0 {
             had_error = true;
         } else {
-            total_hits = total_hits + h;
+            total_hits = total_hits + h_stdin;
+        }
+    } else if (state & 16) != 0 {
+        let mut err_rec: i64 = 0;
+        let mut frev_rec: Vec<String> = Vec::new();
+        while files.len() > 0 {
+            move_one(&mut files, &mut frev_rec);
+        }
+        while frev_rec.len() > 0 {
+            let h_rec: i64 = scan_operand_one(
+                &mut frev_rec,
+                &pattern_raw,
+                show_numbers,
+                count_only,
+                list_only,
+                ignore_case,
+                &mut err_rec,
+            );
+            if h_rec < 0 {
+                had_error = true;
+            } else {
+                total_hits = total_hits + h_rec;
+            }
+        }
+        if err_rec > 0 {
+            had_error = true;
         }
     } else {
         let show_prefix: bool = files.len() > 1;
-        let mut frev: Vec<String> = Vec::new();
+        let mut frev_norm: Vec<String> = Vec::new();
         while files.len() > 0 {
-            move_one(&mut files, &mut frev);
+            move_one(&mut files, &mut frev_norm);
         }
-        while frev.len() > 0 {
-            let h: i64 = scan_one(
-                &mut frev,
+        while frev_norm.len() > 0 {
+            let h_norm: i64 = scan_one(
+                &mut frev_norm,
                 &pattern_raw,
                 show_prefix,
                 show_numbers,
@@ -373,10 +627,10 @@ fn main() -> i32 {
                 list_only,
                 ignore_case,
             );
-            if h < 0 {
+            if h_norm < 0 {
                 had_error = true;
             } else {
-                total_hits = total_hits + h;
+                total_hits = total_hits + h_norm;
             }
         }
     }

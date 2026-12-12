@@ -88,3 +88,12 @@ refreshed: 2026-12-12 11:01:47 CST on 25027, source dir /media/vdb/ruili/sagrep-
 - driver branch rust2asm-argv-fs-stdin pushed to sarust remote at d4f72c89c7f15b487de69ec12dc249177153ad04 (ls-remote verified)
 - current readings per RESULT-49029.md: GNU grep -F MATCH 15, DIFF channel-only 4 (eprintln gap); eight-grid still 0/8 (100MB cells quadratic timeout, recursive cells no read_dir at that point)
 - excluded as before: corpus big.txt, binaries, *.o, caches
+
+## refresh2 (muse 49323)
+refreshed: 2026-12-12 11:37:17 CST on 25027, source dir /media/vdb/ruili/sagrep-rsa
+- sagrep.rsa replaced with read_dir (-r/--files) version: 644 lines, md5 a230bcd82b12c0ae52bb23e5f0a823fc
+- sagrep.sla replaced with emitted SLA (split index_of+view perf fix): 701 lines, md5 3b15cd037b029bcf835a14946ceb9fc7
+- RESULT-49323.md added: 92 lines, md5 3ffb77a6ad6ed744a198cfdfcf546f10 (four-item record: driver push, package refresh, read_dir surface, quadratic perf fix; RESULT-49029.md unchanged)
+- driver branches on sarust remote: rust2asm-argv-fs-stdin d4f72c89c7f15b487de69ec12dc249177153ad04, rust2asm-read-dir 95e64d8d005e523b1957c9e660e04ce152233f6c (ls-remote verified)
+- current readings per RESULT-49323.md: GNU grep -F MATCH 15/15 + recursive 9/9; 100MB -c 13-20s (was 100KB >120s timeout); eight-grid formal verify not re-run, -i still unsupported rc2
+- excluded as before: corpus big.txt/perf corpora, binaries, *.o, caches

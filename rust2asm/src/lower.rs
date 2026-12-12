@@ -482,6 +482,145 @@ const STR_SLICE_HELPER: &str = r#"fn rsa_str_slice(s: Str, lo: u64, hi: u64) -> 
 }
 "#;
 
+/// Batch memchr helper (muse 49885, sagrep scan kernel): single-byte
+/// SWAR search, eight bytes at a time over an unaligned `&[u64]`
+/// view (haszero mask on `word ^ broadcast(byte)`), candidate words
+/// byte-scanned, <8-byte tail byte-scanned. Contract: first index
+/// >= `from` holding `byte`, -1 on miss (`from >= len` included).
+/// Decomposition on 25027 (100MB all-hit corpus, 1,562,500 lines,
+/// min of 5, load ~11-12): read 0.468s, split+contains 1.42-1.52s;
+/// the per-line helper-call setup (views, divisions, broadcast)
+/// is the scan kernel's largest term, ahead of the word scans
+/// themselves. So this segment (a) routes single-byte needles
+/// through this lean helper, (b) gives `.contains()` its own lean
+/// helper below, and (c) hoists the memchr state (views, broadcast,
+/// word count) out of the streaming split loop when the separator
+/// is a single-byte literal, inlining the scan there (measured
+/// split+contains probe 1.42 -> 1.22s; a fully fused inline
+/// split+contains probe reached 0.67s, but no native surface
+/// expresses that fusion yet -- registered, not invented).
+const MEMCHR_HELPER: &str = r#"fn rsa_memchr(s: Str, byte: u64, from: u64) -> i64 {
+    if from >= s.len {
+        return -1 as i64;
+    };
+    let view = __slice_view(s.ptr as ptr, s.len);
+    let ones: u64 = 72340172838076673;
+    let hi: u64 = ones * 128;
+    let bcast: u64 = byte * ones;
+    let words: u64 = s.len / 8;
+    let w: &[u64] = __slice_view(s.ptr as ptr, words);
+    let wi: u64 = from / 8;
+    while wi < words {
+        let v = w[wi] ^ bcast;
+        let m = (v - ones) & (0 - v - 1) & hi;
+        if m != 0 {
+            let i: u64 = wi * 8;
+            if i < from {
+                i = from;
+            };
+            let end: u64 = wi * 8 + 8;
+            while i < end {
+                if view[i] as u64 == byte {
+                    return i as i64;
+                };
+                i = i + 1;
+            }
+        };
+        wi = wi + 1;
+    }
+    let i: u64 = words * 8;
+    if i < from {
+        i = from;
+    };
+    while i < s.len {
+        if view[i] as u64 == byte {
+            return i as i64;
+        };
+        i = i + 1;
+    }
+    return -1 as i64;
+}
+"#;
+
+/// Lean `.contains()` helper (muse 49885): same SWAR first-byte
+/// scan as `rsa_str_index_of`, but no `from` handling and no
+/// `last / 8` division -- the candidate byte loop clamps to
+/// `last + 1` instead. Empty needle is true, over-long needle
+/// false, exactly the old `(rsa_str_index_of(..) >= 0)` contract.
+/// A single-byte needle routes to `rsa_memchr`.
+const CONTAINS_HELPER: &str = r#"fn rsa_str_contains(s: Str, ndl: Str) -> bool {
+    if ndl.len == 0 {
+        return true;
+    };
+    if ndl.len > s.len {
+        return false;
+    };
+    let nview = __slice_view(ndl.ptr as ptr, ndl.len);
+    if ndl.len == 1 {
+        return rsa_memchr(s, nview[0] as u64, 0) >= 0;
+    };
+    let view = __slice_view(s.ptr as ptr, s.len);
+    let first = nview[0];
+    let last: u64 = s.len - ndl.len;
+    let ones: u64 = 72340172838076673;
+    let hi: u64 = ones * 128;
+    let bcast: u64 = (first as u64) * ones;
+    let words: u64 = s.len / 8;
+    let w: &[u64] = __slice_view(s.ptr as ptr, words);
+    let wi: u64 = 0;
+    while wi < words {
+        let v = w[wi] ^ bcast;
+        let m = (v - ones) & (0 - v - 1) & hi;
+        if m != 0 {
+            let i: u64 = wi * 8;
+            let end: u64 = wi * 8 + 8;
+            if end > last + 1 {
+                end = last + 1;
+            };
+            while i < end {
+                if view[i] == first {
+                    let j: u64 = 1;
+                    let ok: bool = true;
+                    while j < ndl.len {
+                        if view[i + j] != nview[j] {
+                            ok = false;
+                            j = ndl.len;
+                        } else {
+                            j = j + 1;
+                        };
+                    }
+                    if ok {
+                        return true;
+                    };
+                };
+                i = i + 1;
+            }
+        };
+        wi = wi + 1;
+    }
+    let i: u64 = words * 8;
+    while i <= last {
+        if view[i] == first {
+            let j: u64 = 1;
+            let ok: bool = true;
+            while j < ndl.len {
+                if view[i + j] != nview[j] {
+                    ok = false;
+                    j = ndl.len;
+                } else {
+                    j = j + 1;
+                };
+            }
+            if ok {
+                return true;
+            };
+        };
+        i = i + 1;
+    }
+    return false;
+}
+"#;
+
 /// Byte-scan search helper (muse 49557, sagrep perf): `.contains()`
 /// and the `.split()` collect helpers search through this helper
 /// instead of the wrap-string extern `sla_string_index_of`. The
@@ -512,8 +651,11 @@ const INDEX_OF_HELPER: &str = r#"fn rsa_str_index_of(s: Str, ndl: Str, from: u64
     if ndl.len > s.len {
         return -1 as i64;
     };
-    let view = __slice_view(s.ptr as ptr, s.len);
     let nview = __slice_view(ndl.ptr as ptr, ndl.len);
+    if ndl.len == 1 {
+        return rsa_memchr(s, nview[0] as u64, from);
+    };
+    let view = __slice_view(s.ptr as ptr, s.len);
     let first = nview[0];
     let last: u64 = s.len - ndl.len;
     if from > last {
@@ -525,8 +667,7 @@ const INDEX_OF_HELPER: &str = r#"fn rsa_str_index_of(s: Str, ndl: Str, from: u64
     let words: u64 = s.len / 8;
     let w: &[u64] = __slice_view(s.ptr as ptr, words);
     let wi: u64 = from / 8;
-    let wlast: u64 = last / 8;
-    while wi < words && wi <= wlast {
+    while wi < words {
         let v = w[wi] ^ bcast;
         let m = (v - ones) & (0 - v - 1) & hi;
         if m != 0 {
@@ -1271,6 +1412,10 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
         // muse 49557: `.contains()` / `.split()` search helper
         // `rsa_str_index_of` (see INDEX_OF_HELPER); emitted before
         // the split collect helpers that call it.
+        out.push_str(MEMCHR_HELPER);
+        out.push('\n');
+        out.push_str(CONTAINS_HELPER);
+        out.push('\n');
         out.push_str(INDEX_OF_HELPER);
         out.push('\n');
     }
@@ -5559,6 +5704,34 @@ fn split_sep_is_multi(arg: &Expr) -> bool {
             .map(|(runes, sla_safe)| sla_safe && runes.len() > 1)
             .unwrap_or(false),
         _ => false,
+    }
+}
+
+
+/// The separator as a single byte, when it is a one-rune literal
+/// whose rune is ASCII (muse 49885): such a separator takes the
+/// hoisted inline memchr scan in the streaming split loop. A
+/// multi-byte single rune (e.g. 'é') or a multi-rune separator
+/// answers None and keeps the `rsa_str_index_of` call.
+fn split_sep_byte(arg: &Expr) -> Option<u8> {
+    match arg {
+        Expr::Char(c) => {
+            let (runes, _) = decode_str_lit_runes(c)?;
+            if runes.len() == 1 && (runes[0] as u32) < 128 {
+                Some(runes[0] as u8)
+            } else {
+                None
+            }
+        }
+        Expr::Str(s) => {
+            let (runes, sla_safe) = decode_str_lit_runes(s)?;
+            if sla_safe && runes.len() == 1 && (runes[0] as u32) < 128 {
+                Some(runes[0] as u8)
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 
@@ -14973,8 +15146,20 @@ fn lower_for(
                 )?);
                 return Ok(s);
             }
+            // muse 49885: a single-byte literal separator takes
+            // the hoisted inline memchr scan -- views, broadcast
+            // and word count bound once before the loop, the SWAR
+            // scan inlined per part instead of a helper call whose
+            // setup (views/divisions/broadcast) measured as the
+            // scan kernel's largest per-line term. Other
+            // separators keep the `rsa_str_index_of` call (which
+            // itself routes single-byte needles to `rsa_memchr`).
+            let sep_byte = split_sep_byte(&args[0]);
             let mut names: Vec<String> = Vec::new();
-            for suffix in ["src", "sep", "start", "done", "idx"] {
+            for suffix in [
+                "src", "sep", "start", "done", "idx", "view", "w", "ones", "hi", "bcast",
+                "words", "wi", "i", "end", "v", "m",
+            ] {
                 let mut name = format!("__s09_{var}_{suffix}{seq_suffix}");
                 let mut n = 2;
                 while locals.contains(&name) || names.contains(&name) {
@@ -14985,6 +15170,10 @@ fn lower_for(
             }
             let (src_n, sep_n, start_n, done_n, idx_n) =
                 (&names[0], &names[1], &names[2], &names[3], &names[4]);
+            let (view_n, w_n, ones_n, hi_n, bcast_n, words_n, wi_n, i_n, end_n, v_n, m_n) = (
+                &names[5], &names[6], &names[7], &names[8], &names[9], &names[10], &names[11],
+                &names[12], &names[13], &names[14], &names[15],
+            );
             // Bind by field copy, not by value: `let src: Str = path;`
             // moves a Str local in SLA (UseAfterMove on a second
             // split over the same receiver, probed via sagrep), while
@@ -14997,10 +15186,69 @@ fn lower_for(
             s.push_str(&format!("{pad}let {sep_n}: Str = {sep_view};\n"));
             s.push_str(&format!("{pad}let {start_n}: u64 = 0;\n"));
             s.push_str(&format!("{pad}let {done_n}: u64 = 0;\n"));
+            if let Some(byte) = sep_byte {
+                s.push_str(&format!(
+                    "{pad}let {view_n} = __slice_view({src_n}.ptr as ptr, {src_n}.len);\n"
+                ));
+                s.push_str(&format!("{pad}let {ones_n}: u64 = 72340172838076673;\n"));
+                s.push_str(&format!("{pad}let {hi_n}: u64 = {ones_n} * 128;\n"));
+                s.push_str(&format!("{pad}let {bcast_n}: u64 = {byte} * {ones_n};\n"));
+                s.push_str(&format!("{pad}let {words_n}: u64 = {src_n}.len / 8;\n"));
+                s.push_str(&format!(
+                    "{pad}let {w_n}: &[u64] = __slice_view({src_n}.ptr as ptr, {words_n});\n"
+                ));
+            }
             s.push_str(&format!("{pad}while {done_n} == 0 {{\n"));
-            s.push_str(&format!(
-                "{pad}    let {idx_n} = rsa_str_index_of({src_n}, {sep_n}, {start_n});\n"
-            ));
+            if let Some(byte) = sep_byte {
+                // Inline memchr from {start_n}: same contract as
+                // rsa_memchr({src_n}, byte, {start_n}).
+                s.push_str(&format!("{pad}    let {idx_n}: i64 = -1 as i64;\n"));
+                s.push_str(&format!("{pad}    if {start_n} < {src_n}.len {{\n"));
+                s.push_str(&format!("{pad}        let {wi_n}: u64 = {start_n} / 8;\n"));
+                s.push_str(&format!(
+                    "{pad}        while {wi_n} < {words_n} && {idx_n} < 0 {{\n"
+                ));
+                s.push_str(&format!("{pad}            let {v_n} = {w_n}[{wi_n}] ^ {bcast_n};\n"));
+                s.push_str(&format!(
+                    "{pad}            let {m_n} = ({v_n} - {ones_n}) & (0 - {v_n} - 1) & {hi_n};\n"
+                ));
+                s.push_str(&format!("{pad}            if {m_n} != 0 {{\n"));
+                s.push_str(&format!("{pad}                let {i_n}: u64 = {wi_n} * 8;\n"));
+                s.push_str(&format!(
+                    "{pad}                if {i_n} < {start_n} {{ {i_n} = {start_n}; }};\n"
+                ));
+                s.push_str(&format!("{pad}                let {end_n}: u64 = {wi_n} * 8 + 8;\n"));
+                s.push_str(&format!(
+                    "{pad}                while {i_n} < {end_n} && {idx_n} < 0 {{\n"
+                ));
+                s.push_str(&format!(
+                    "{pad}                    if {view_n}[{i_n}] == {byte} {{ {idx_n} = {i_n} as i64; }};\n"
+                ));
+                s.push_str(&format!("{pad}                    {i_n} = {i_n} + 1;\n"));
+                s.push_str(&format!("{pad}                }}\n"));
+                s.push_str(&format!("{pad}            }};\n"));
+                s.push_str(&format!("{pad}            {wi_n} = {wi_n} + 1;\n"));
+                s.push_str(&format!("{pad}        }}\n"));
+                s.push_str(&format!("{pad}        if {idx_n} < 0 {{\n"));
+                s.push_str(&format!("{pad}            let {i_n}: u64 = {words_n} * 8;\n"));
+                s.push_str(&format!(
+                    "{pad}            if {i_n} < {start_n} {{ {i_n} = {start_n}; }};\n"
+                ));
+                s.push_str(&format!(
+                    "{pad}            while {i_n} < {src_n}.len && {idx_n} < 0 {{\n"
+                ));
+                s.push_str(&format!(
+                    "{pad}                if {view_n}[{i_n}] == {byte} {{ {idx_n} = {i_n} as i64; }};\n"
+                ));
+                s.push_str(&format!("{pad}                {i_n} = {i_n} + 1;\n"));
+                s.push_str(&format!("{pad}            }}\n"));
+                s.push_str(&format!("{pad}        }};\n"));
+                s.push_str(&format!("{pad}    }};\n"));
+            } else {
+                s.push_str(&format!(
+                    "{pad}    let {idx_n} = rsa_str_index_of({src_n}, {sep_n}, {start_n});\n"
+                ));
+            }
             s.push_str(&format!(
                 "{pad}    let {var}: Str = str_slice({src_n}, {start_n}, {src_n}.len);\n"
             ));
@@ -15682,7 +15930,7 @@ fn lower_expr(
                     arg, arg_kind, ".contains()", in_main, fname, ret_ty, cur, locals,
                     local_strs, cx,
                 )?;
-                return Ok(format!("(rsa_str_index_of({hay}, {ndl}, 0) >= 0)"));
+                return Ok(format!("rsa_str_contains({hay}, {ndl})"));
             }
             // D-IMPL-3 (muse 42420): `.chars()` only lowers as a
             // `for..in` iterable (see `lower_for`); in value position
@@ -19370,7 +19618,11 @@ mod tests {
         // muse 49710: for-split streams through a cursor, no Vec collect.
         assert!(sla.contains("let __s09_part_src: Str = Str { ptr: (Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) }).ptr, len: (Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) }).len };"), "{sla}");
         assert!(sla.contains("let __s09_part_sep: Str = Str { ptr: STR_PTR(\",\") as u64, len: STR_LEN(\",\") };"), "{sla}");
-        assert!(sla.contains("let __s09_part_idx = rsa_str_index_of(__s09_part_src, __s09_part_sep, __s09_part_start);"), "{sla}");
+        // muse 49885: single-byte literal sep hoists the memchr state
+        // and inlines the scan; no per-part helper call.
+        assert!(sla.contains("let __s09_part_bcast: u64 = 44 * __s09_part_ones;"), "{sla}");
+        assert!(sla.contains("let __s09_part_idx: i64 = -1 as i64;"), "{sla}");
+        assert!(!sla.contains("rsa_str_index_of(__s09_part_src, __s09_part_sep"), "{sla}");
         assert!(sla.contains("let part: Str = str_slice(__s09_part_src, __s09_part_start, __s09_part_src.len);"), "{sla}");
         assert!(!sla.contains("__s09_part_parts"), "{sla}");
         assert!(sla.contains("@import \"sla_std/str.sla\""), "{sla}");
@@ -19394,6 +19646,22 @@ mod tests {
         );
         assert!(sla.contains("return Ok(Str { ptr: q as u64, len: n });"), "{sla}");
         assert!(!sla.contains("bytes.push(view[i])"), "{sla}");
+    }
+
+    #[test]
+    fn emits_memchr_batch_49885() {
+        // muse 49885: batch memchr helper, lean contains helper,
+        // single-byte needles route to memchr, multi-rune split
+        // separator keeps the index_of call (no hoisted scan).
+        let sla = emit(
+            "fn main() -> i32 { let s = format!(\"a::b::c\"); for part in s.split(\"::\") { if part.contains(\"b\") { println!(\"{}\", part); } } return 0; }",
+        );
+        assert!(sla.contains("fn rsa_memchr(s: Str, byte: u64, from: u64) -> i64 {"), "{sla}");
+        assert!(sla.contains("fn rsa_str_contains(s: Str, ndl: Str) -> bool {"), "{sla}");
+        assert!(sla.contains("return rsa_memchr(s, nview[0] as u64, 0) >= 0;"), "{sla}");
+        assert!(sla.contains("return rsa_memchr(s, nview[0] as u64, from);"), "{sla}");
+        assert!(sla.contains("let __s09_part_idx = rsa_str_index_of(__s09_part_src, __s09_part_sep, __s09_part_start);"), "{sla}");
+        assert!(!sla.contains("__s09_part_bcast"), "{sla}");
     }
 
     #[test]
@@ -19794,7 +20062,7 @@ mod tests {
             "fn main() -> i32 { let s = format!(\"hello\"); if s.contains(\"ell\") { println!(\"yes\"); } else { println!(\"no\"); } return 0; }",
         );
         assert!(
-            sla.contains("rsa_str_index_of(Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) }, Str { ptr: STR_PTR(\"ell\") as u64, len: STR_LEN(\"ell\") }, 0) >= 0"),
+            sla.contains("rsa_str_contains(Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) }, Str { ptr: STR_PTR(\"ell\") as u64, len: STR_LEN(\"ell\") })"),
             "{sla}"
         );
         // muse 49557: byte-scan helper instead of the wrap extern.
@@ -19809,7 +20077,7 @@ mod tests {
             "fn main() -> i32 { let t = format!(\"hello\"); let s = &t; if s.contains(\"ell\") { println!(\"yes\"); } else { println!(\"no\"); } return 0; }",
         );
         assert!(
-            sla.contains("rsa_str_index_of(s, Str { ptr: STR_PTR(\"ell\") as u64, len: STR_LEN(\"ell\") }, 0) >= 0"),
+            sla.contains("rsa_str_contains(s, Str { ptr: STR_PTR(\"ell\") as u64, len: STR_LEN(\"ell\") })"),
             "{sla}"
         );
     }
@@ -19820,7 +20088,7 @@ mod tests {
             "fn main() -> i32 { let s = format!(\"hello\"); let n = format!(\"ell\"); if s.contains(&n) { println!(\"yes\"); } else { println!(\"no\"); } return 0; }",
         );
         assert!(
-            sla.contains("rsa_str_index_of(Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) }, Str { ptr: STR_PTR(STRING_BUF_AS_STR(n)) as u64, len: STR_LEN(STRING_BUF_AS_STR(n)) }, 0) >= 0"),
+            sla.contains("rsa_str_contains(Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) }, Str { ptr: STR_PTR(STRING_BUF_AS_STR(n)) as u64, len: STR_LEN(STRING_BUF_AS_STR(n)) })"),
             "{sla}"
         );
     }
@@ -20641,7 +20909,7 @@ mod tests {
             "fn main() -> i32 { let s = format!(\"{}{}\", \"a\", \"b\"); let n = format!(\"{}\", \"b\"); if s.contains(&n) { println!(\"yes\"); } else { println!(\"no\"); } return 0; }",
         );
         assert!(
-            sla.contains("rsa_str_index_of(Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) }, Str { ptr: STR_PTR(STRING_BUF_AS_STR(n)) as u64, len: STR_LEN(STRING_BUF_AS_STR(n)) }, 0)"),
+            sla.contains("rsa_str_contains(Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) }, Str { ptr: STR_PTR(STRING_BUF_AS_STR(n)) as u64, len: STR_LEN(STRING_BUF_AS_STR(n)) })"),
             "{sla}"
         );
     }

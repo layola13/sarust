@@ -79,3 +79,12 @@ sagrep-rsa/text.txt
 
 ## submission (muse 49267/49269)
 Same source set submitted to: sarust branch sagrep-rsa-submit-49267 under examples/sagrep-rsa/ (base d4f72c8, rust2asm-argv-fs-stdin IO surface) and sala branch sagrep-rsa-submit-49267 under demos/grep-rsa/ (base fb058a3 main). Tar /media/vdb/ruili/sagrep-rsa-49265.tar.gz was made under 49265 before the 49267 correction and is superseded by these branches.
+
+## refresh (muse 49323)
+refreshed: 2026-12-12 11:01:47 CST on 25027, source dir /media/vdb/ruili/sagrep-rsa
+- sagrep.rsa replaced with IO-surface version: 390 lines, md5 7a94687bfd132e4e7d360cba25b3b7ad
+- sagrep.sla replaced with emitted SLA for that source: 489 lines, md5 6759a59400a39ce44bc500b1725951ec
+- RESULT-49029.md added: 91 lines, md5 c03f087b8ace222e4ab947b133771fe9 (IO segment record; supersedes the 08:12 eight-grid reading in RESULT.md for current state)
+- driver branch rust2asm-argv-fs-stdin pushed to sarust remote at d4f72c89c7f15b487de69ec12dc249177153ad04 (ls-remote verified)
+- current readings per RESULT-49029.md: GNU grep -F MATCH 15, DIFF channel-only 4 (eprintln gap); eight-grid still 0/8 (100MB cells quadratic timeout, recursive cells no read_dir at that point)
+- excluded as before: corpus big.txt, binaries, *.o, caches

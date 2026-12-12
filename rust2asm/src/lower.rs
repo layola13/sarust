@@ -206,9 +206,18 @@ const ARGS_COLLECT_HELPER: &str = r#"fn rsa_args_collect() -> Vec<Str> {
 /// Hand-lowered `std::fs::read_to_string(path)` helper (muse 49029):
 /// the wrap `sla_fs_read_to_string` (host-authority gated: no policy
 /// context -> Err(10) PERMISSION_DENIED, probed) with a 1e9-byte cap
-/// (over-cap -> Err(TRUNCATED)); the buffer is copied into an owned
-/// Str via the `&[u8]` view + `Vec<u8>` + `str_from_bytes_v` route
-/// (never the deref route — see module docs). Error type is the
+/// (over-cap -> Err(TRUNCATED)). Perf (muse 49710): the returned
+/// Str is a zero-copy view over the runtime read buffer instead of
+/// the old per-byte `Vec<u8>` push copy + `str_from_bytes_v` second
+/// copy (measured 32MB read 0.43s -> 0.16s on 25027; the runtime
+/// `str_from_bytes` memcpy route alone was 0.20s). The buffer is
+/// never freed -- the old shape never called
+/// `sla_fs_read_buffer_free` either, it leaked the buffer AND
+/// copied -- so the only observable change is aliasing: the
+/// returned String shares the read buffer, the same aliasing
+/// `.split()` parts already have over their receiver, and no rsa
+/// surface mutates a String buffer in place (`push_str` /
+/// `to_ascii_lowercase` build fresh buffers). Error type is the
 /// SA_STD_ERR `i32` code. Probed on 25027 (probe49029 p2_fs/p6_fserr/
 /// p7_fscap + helpers_probe: text.txt 48 bytes read back verbatim
 /// under SA_POLICY_ALLOW_ALL=1, err=10 without a policy).
@@ -219,13 +228,11 @@ const FS_READ_HELPER: &str = r#"fn rsa_fs_read_to_string(path: Str) -> Result<St
             let owner = FsReadBuffer { raw: b.raw };
             let view = sla_fs_read_buffer_data(&owner);
             let n = sla_fs_read_buffer_len(b.raw);
-            let bytes: Vec<u8> = Vec::new();
-            let i: u64 = 0;
-            while i < n {
-                bytes.push(view[i]);
-                i = i + 1;
-            }
-            return Ok(str_from_bytes_v(bytes));
+            if n == 0 {
+                return Ok(Str { ptr: 0, len: 0 });
+            };
+            let q = &view[0];
+            return Ok(Str { ptr: q as u64, len: n });
         },
         Err(e) => {
             return Err(e);
@@ -365,26 +372,42 @@ const TRIM_HELPER: &str = r#"fn rsa_str_trim_guarded(sv: Str) -> Str {
 /// other byte (including UTF-8 continuation/lead bytes >= 128) is
 /// copied unchanged, so non-ASCII text is preserved byte for byte --
 /// unlike `.to_lowercase()` (full Unicode), which stays unimplemented
-/// and loudly rejected. Byte-wise via `str_byte_at` + Vec<u8> push +
-/// `str_from_bytes_v` (the fs-read accumulation shape; bytes read
-/// through a `__slice_view`, not a per-byte extern call), never the
-/// per-rune str_from_rune+str_concat shape measured at ~330us/char
-/// in muse 49323. Needs the str import (
-/// `str_from_bytes_v`) plus the Vec import.
+/// and loudly rejected. Perf (muse 49710): one runtime
+/// `str_from_bytes` memcpy into a fresh owned buffer, then an
+/// in-place SWAR fold eight bytes at a time over a `&[u64]` view
+/// (mask formula verified exhaustively over all byte values and
+/// positions; tail bytes fold byte-wise), replacing the per-byte
+/// Vec<u8> push loop (32MB fold stage ~0.30s -> ~0.02s on 25027).
+/// The copy is what makes the in-place fold sound: the receiver
+/// buffer is never mutated. Needs the str import
+/// (`str_from_bytes`).
 const ASCII_LOWER_HELPER: &str = r#"fn rsa_str_ascii_lower(s: Str) -> Str {
-    let bytes: Vec<u8> = Vec::new();
-    let view = __slice_view(s.ptr as ptr, s.len);
+    if s.len == 0 {
+        return Str { ptr: 0, len: 0 };
+    };
+    let out = str_from_bytes(s.ptr, s.len);
+    let ones: u64 = 72340172838076673;
+    let hi: u64 = ones * 128;
+    let words: u64 = out.len / 8;
+    let w: &[u64] = __slice_view(out.ptr as ptr, words);
     let i: u64 = 0;
-    while i < s.len {
-        let b = view[i];
-        if b >= 65 && b <= 90 {
-            bytes.push(b + 32);
-        } else {
-            bytes.push(b);
-        };
+    while i < words {
+        let x = w[i];
+        let t = x & (ones * 127);
+        let m = ((t + ones * 63) & (0 - (t + ones * 37) - 1) & hi & (0 - x - 1)) >> 2;
+        w[i] = x + m;
         i = i + 1;
     }
-    return str_from_bytes_v(bytes);
+    let view = __slice_view(out.ptr as ptr, out.len);
+    let j: u64 = words * 8;
+    while j < out.len {
+        let b = view[j];
+        if b >= 65 && b <= 90 {
+            view[j] = b + 32;
+        };
+        j = j + 1;
+    }
+    return out;
 }
 "#;
 
@@ -397,11 +420,17 @@ const ASCII_LOWER_HELPER: &str = r#"fn rsa_str_ascii_lower(s: Str) -> Str {
 /// whole-text `contains("\0")` binary check: +2.16s over read),
 /// which made it the largest single stage of sagrep (plain -c
 /// 100MB 16.5s, -i output form 30.0s against the 30s grid
-/// timeout). This helper is the same naive algorithm over
-/// `__slice_view` bytes (the ASCII_LOWER_HELPER shape, measured
-/// ~8ns/byte including Vec push), so semantics are unchanged:
-/// first index >= `from`, -1 on miss, `from` (clamped to len)
-/// for an empty needle -- exactly the extern's contract.
+/// timeout). The first version was the same naive algorithm over
+/// `__slice_view` bytes (~4.3ns/byte on a miss scan, muse 49710
+/// decomposition). Perf (muse 49710): the first-byte scan is now
+/// SWAR -- eight bytes at a time over an unaligned `&[u64]` view
+/// (probed: unaligned view loads work), the classic haszero mask
+/// on `word ^ broadcast(first)`; a word with a candidate is
+/// byte-scanned with the original verify loop, and the <8-byte
+/// tail keeps the byte loop, so semantics are unchanged: first
+/// index >= `from`, -1 on miss, `from` (clamped to len) for an
+/// empty needle -- exactly the extern's contract. Measured 32MB
+/// whole-text NUL miss scan stage 0.139s -> 0.017s on 25027.
 const INDEX_OF_HELPER: &str = r#"fn rsa_str_index_of(s: Str, ndl: Str, from: u64) -> i64 {
     if ndl.len == 0 {
         if from > s.len {
@@ -416,7 +445,53 @@ const INDEX_OF_HELPER: &str = r#"fn rsa_str_index_of(s: Str, ndl: Str, from: u64
     let nview = __slice_view(ndl.ptr as ptr, ndl.len);
     let first = nview[0];
     let last: u64 = s.len - ndl.len;
-    let i: u64 = from;
+    if from > last {
+        return -1 as i64;
+    };
+    let ones: u64 = 72340172838076673;
+    let hi: u64 = ones * 128;
+    let bcast: u64 = (first as u64) * ones;
+    let words: u64 = s.len / 8;
+    let w: &[u64] = __slice_view(s.ptr as ptr, words);
+    let wi: u64 = from / 8;
+    let wlast: u64 = last / 8;
+    while wi < words && wi <= wlast {
+        let v = w[wi] ^ bcast;
+        let m = (v - ones) & (0 - v - 1) & hi;
+        if m != 0 {
+            let i: u64 = wi * 8;
+            if i < from {
+                i = from;
+            };
+            let end: u64 = wi * 8 + 8;
+            if end > last + 1 {
+                end = last + 1;
+            };
+            while i < end {
+                if view[i] == first {
+                    let j: u64 = 1;
+                    let ok: bool = true;
+                    while j < ndl.len {
+                        if view[i + j] != nview[j] {
+                            ok = false;
+                            j = ndl.len;
+                        } else {
+                            j = j + 1;
+                        };
+                    }
+                    if ok {
+                        return i as i64;
+                    };
+                };
+                i = i + 1;
+            }
+        };
+        wi = wi + 1;
+    }
+    let i: u64 = words * 8;
+    if i < from {
+        i = from;
+    };
     while i <= last {
         if view[i] == first {
             let j: u64 = 1;
@@ -500,13 +575,25 @@ fn rsa_buf_write(buf: &Vec<u8>, pos: &i64, s: Str) {
         sa_io_write_all(sa_io_stdout(), s.ptr as ptr, s.len);
         return;
     };
-    let view = __slice_view(s.ptr as ptr, s.len);
+    let p: u64 = (*pos) as u64;
+    let q = &buf[0];
+    let bp = q as u64;
+    let words: u64 = s.len / 8;
+    let sw: &[u64] = __slice_view(s.ptr as ptr, words);
+    let dw: &[u64] = __slice_view((bp + p) as ptr, words);
     let i: u64 = 0;
-    while i < s.len {
-        buf[(*pos) as u64] = view[i];
-        *pos = (*pos) + 1;
+    while i < words {
+        dw[i] = sw[i];
         i = i + 1;
     }
+    let view = __slice_view(s.ptr as ptr, s.len);
+    let dv = __slice_view((bp + p) as ptr, s.len);
+    let j: u64 = words * 8;
+    while j < s.len {
+        dv[j] = view[j];
+        j = j + 1;
+    }
+    *pos = (*pos) + s.len as i64;
 }
 fn rsa_buf_push_byte(buf: &Vec<u8>, pos: &i64, b: u8) {
     if (*pos) >= 8192 {
@@ -2439,6 +2526,12 @@ enum Kind {
 /// Lowering context: the crate's symbol tables plus the feature
 /// scan flags. Built once by `Cx::build`, then read-only.
 pub(crate) struct Cx {
+    /// Sequence number for `for x in s.split(..)` synthetic bindings
+    /// (muse 49710): two split loops over the same variable name in
+    /// one fn would otherwise redeclare the same `__s09_<var>_*`
+    /// names in one SLA scope. Interior mutability because lowering
+    /// takes `&Cx` everywhere.
+    split_loop_seq: std::cell::Cell<usize>,
     uses_print: bool,
     uses_format: bool,
     uses_args: bool,
@@ -2599,6 +2692,7 @@ enum UseResolve {
 impl Cx {
     fn build(krate: &Crate) -> RsaResult<Cx> {
         let mut cx = Cx {
+            split_loop_seq: std::cell::Cell::new(0),
             uses_print: false,
             uses_format: false,
             uses_args: false,
@@ -14696,60 +14790,107 @@ fn lower_for(
         }
         Expr::MethodCall { recv, name, args } if name == "split" => {
             // D-IMPL-4 (muse 42833): `for part in s.split(sep) { ... }`
-            // desugars to one helper call plus the existing M3 Vec
-            // loop: the helper eagerly collects the parts (d2 shape),
-            // then the loop variable iterates the collected `Vec<Str>`
-            // — so `part` is a Str in the body, like the `chars` arm.
-            // Eager, not lazy: a `break` still splits the whole
-            // string (extra work, same answers); `.next()` / bare
-            // value position stays rejected (see `lower_expr`).
-            // D-IMPL-4-G1 (muse 43115): the helper is picked by the
-            // separator arm — single-rune keeps the owned-element
-            // helper, multi-rune takes the `index_of` helper.
+            // -- the loop variable is a Str in the body, like the
+            // `chars` arm. Perf (muse 49710): the single/multi-rune
+            // arms stream through a cursor instead of eagerly
+            // collecting a `Vec<Str>` first (500k-line split stage
+            // ~0.135s of Vec push + second pass on 25027, on top of
+            // the search itself). The receiver and separator views
+            // are bound once, so a body that rebinds the receiver
+            // still iterates the original buffer -- the same views
+            // the eager collect produced; `break` / `continue` /
+            // `return` keep their meaning because the cursor
+            // advances (or `done` is set) before the body runs.
+            // The empty-separator arm keeps the per-rune collect
+            // helper (D-IMPL-4-G2, muse 43115). `.next()` / bare
+            // value position stays on the collect helpers (see
+            // `lower_expr`).
             let (recv_view, sep_view, arm) = split_call_views(
                 recv, args, in_main, fname, ret_ty, cur, locals, local_strs, cx,
             )?;
-            // D-IMPL-4-G2 (muse 43115): the empty separator
-            // takes the per-rune helper, which takes only the
-            // receiver (the separator is unused there).
-            let call = match arm {
-                SplitArm::Single => {
-                    format!("rsa_str_split_collect({recv_view}, {sep_view})")
-                }
-                SplitArm::Multi => {
-                    format!("rsa_str_split_collect_multi({recv_view}, {sep_view})")
-                }
-                SplitArm::Empty => {
-                    format!("rsa_str_split_collect_empty({recv_view})")
-                }
-            };
-            let mut parts = format!("__s09_{var}_parts");
-            let mut n = 2;
-            while locals.contains(&parts) {
-                parts = format!("__s09_{var}_parts_{n}");
-                n += 1;
-            }
             let mut body_strs = local_strs.clone();
             body_strs.insert(var.to_string(), StrKind::Str);
-            // The synthesized `parts` binding is a real local from
-            // here on: the Vec arm resolves its iterable through
-            // `lower_expr`, which requires bare names to be locals.
-            let mut for_locals = locals.clone();
-            for_locals.insert(parts.clone());
-            let mut s = format!("{pad}let {parts}: Vec<Str> = {call};\n");
-            s.push_str(&lower_for(
-                var,
-                &Expr::Path(parts),
-                body,
-                ind,
-                in_main,
-                ret_ty,
-                fname,
-                cur,
-                &for_locals,
-                &body_strs,
-                cx,
-            )?);
+            let seq = cx.split_loop_seq.get();
+            cx.split_loop_seq.set(seq + 1);
+            let seq_suffix = if seq == 0 {
+                String::new()
+            } else {
+                format!("_{}", seq + 1)
+            };
+            if arm == SplitArm::Empty {
+                let mut parts = format!("__s09_{var}_parts{seq_suffix}");
+                let mut n = 2;
+                while locals.contains(&parts) {
+                    parts = format!("__s09_{var}_parts_{n}");
+                    n += 1;
+                }
+                let mut for_locals = locals.clone();
+                for_locals.insert(parts.clone());
+                let mut s = format!(
+                    "{pad}let {parts}: Vec<Str> = rsa_str_split_collect_empty({recv_view});\n"
+                );
+                s.push_str(&lower_for(
+                    var,
+                    &Expr::Path(parts),
+                    body,
+                    ind,
+                    in_main,
+                    ret_ty,
+                    fname,
+                    cur,
+                    &for_locals,
+                    &body_strs,
+                    cx,
+                )?);
+                return Ok(s);
+            }
+            let mut names: Vec<String> = Vec::new();
+            for suffix in ["src", "sep", "start", "done", "idx"] {
+                let mut name = format!("__s09_{var}_{suffix}{seq_suffix}");
+                let mut n = 2;
+                while locals.contains(&name) || names.contains(&name) {
+                    name = format!("__s09_{var}_{suffix}_{n}");
+                    n += 1;
+                }
+                names.push(name);
+            }
+            let (src_n, sep_n, start_n, done_n, idx_n) =
+                (&names[0], &names[1], &names[2], &names[3], &names[4]);
+            // Bind by field copy, not by value: `let src: Str = path;`
+            // moves a Str local in SLA (UseAfterMove on a second
+            // split over the same receiver, probed via sagrep), while
+            // the collect helper call it replaces did not. The view
+            // expression is a local or a literal view, so evaluating
+            // its fields twice is pure.
+            let mut s = format!(
+                "{pad}let {src_n}: Str = Str {{ ptr: ({recv_view}).ptr, len: ({recv_view}).len }};\n"
+            );
+            s.push_str(&format!("{pad}let {sep_n}: Str = {sep_view};\n"));
+            s.push_str(&format!("{pad}let {start_n}: u64 = 0;\n"));
+            s.push_str(&format!("{pad}let {done_n}: u64 = 0;\n"));
+            s.push_str(&format!("{pad}while {done_n} == 0 {{\n"));
+            s.push_str(&format!(
+                "{pad}    let {idx_n} = rsa_str_index_of({src_n}, {sep_n}, {start_n});\n"
+            ));
+            s.push_str(&format!(
+                "{pad}    let {var}: Str = str_slice({src_n}, {start_n}, {src_n}.len);\n"
+            ));
+            s.push_str(&format!("{pad}    if {idx_n} >= 0 {{\n"));
+            s.push_str(&format!(
+                "{pad}        {var} = str_slice({src_n}, {start_n}, {idx_n} as u64);\n"
+            ));
+            s.push_str(&format!(
+                "{pad}        {start_n} = {idx_n} as u64 + {sep_n}.len;\n"
+            ));
+            s.push_str(&format!("{pad}    }} else {{\n"));
+            s.push_str(&format!("{pad}        {done_n} = 1;\n"));
+            s.push_str(&format!("{pad}    }};\n"));
+            for stmt in body {
+                s.push_str(&lower_stmt(
+                    stmt, ind + 1, in_main, ret_ty, fname, cur, locals, &body_strs, cx,
+                )?);
+            }
+            s.push_str(&format!("{pad}}}\n"));
             Ok(s)
         }
         _ => Err(RsaError::lower(format!(
@@ -19033,13 +19174,33 @@ mod tests {
             "fn main() -> i32 { let s = format!(\"a,b,c\"); for part in s.split(\",\") { println!(\"{}\", part); } return 0; }",
         );
         assert!(sla.contains("fn rsa_str_split_collect(s: Str, sep: Str) -> Vec<Str> {"), "{sla}");
-        assert!(sla.contains("let __s09_part_parts: Vec<Str> = rsa_str_split_collect(Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) }, Str { ptr: STR_PTR(\",\") as u64, len: STR_LEN(\",\") });"), "{sla}");
-        assert!(sla.contains("for __m3_part_idx in 0..len(__s09_part_parts) {"), "{sla}");
-        assert!(sla.contains("let part = __s09_part_parts[__m3_part_idx];"), "{sla}");
+        // muse 49710: for-split streams through a cursor, no Vec collect.
+        assert!(sla.contains("let __s09_part_src: Str = Str { ptr: (Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) }).ptr, len: (Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) }).len };"), "{sla}");
+        assert!(sla.contains("let __s09_part_sep: Str = Str { ptr: STR_PTR(\",\") as u64, len: STR_LEN(\",\") };"), "{sla}");
+        assert!(sla.contains("let __s09_part_idx = rsa_str_index_of(__s09_part_src, __s09_part_sep, __s09_part_start);"), "{sla}");
+        assert!(sla.contains("let part: Str = str_slice(__s09_part_src, __s09_part_start, __s09_part_src.len);"), "{sla}");
+        assert!(!sla.contains("__s09_part_parts"), "{sla}");
         assert!(sla.contains("@import \"sla_std/str.sla\""), "{sla}");
         assert!(sla.contains("@import \"sa_std/string.sa\""), "{sla}");
         assert!(sla.contains("@import \"sa_std/vec.sa\""), "{sla}");
         assert!(sla.contains("@import \"sa_std/fmt.sai\""), "{sla}");
+    }
+
+    #[test]
+    fn emits_scan_helpers_swar_49710() {
+        // muse 49710 scan-kernel: SWAR first-byte index_of, memcpy +
+        // SWAR in-place ascii fold, zero-copy fs read view.
+        let sla = emit(
+            "fn main() -> i32 { let s = format!(\"AbC\"); let f = s.to_ascii_lowercase(); if f.contains(\"b\") { println!(\"{}\", f); } return 0; }",
+        );
+        assert!(sla.contains("let bcast: u64 = (first as u64) * ones;"), "{sla}");
+        assert!(sla.contains("let w: &[u64] = __slice_view(s.ptr as ptr, words);"), "{sla}");
+        assert!(sla.contains("let out = str_from_bytes(s.ptr, s.len);"), "{sla}");
+        let sla = emit(
+            "fn main() -> i32 { let r = std::fs::read_to_string(\"x.txt\"); match r { Ok(t) => { println!(\"{}\", t); return 0; }, Err(e) => { return e; } } }",
+        );
+        assert!(sla.contains("return Ok(Str { ptr: q as u64, len: n });"), "{sla}");
+        assert!(!sla.contains("bytes.push(view[i])"), "{sla}");
     }
 
     #[test]
@@ -19056,7 +19217,7 @@ mod tests {
         let sla = emit(
             "fn main() -> i32 { let s = format!(\"a,b,c\"); for part in s.split(',') { println!(\"{}\", part); } return 0; }",
         );
-        assert!(sla.contains("rsa_str_split_collect(Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) }, str_from_rune(44))"), "{sla}");
+        assert!(sla.contains("let __s09_part_sep: Str = str_from_rune(44);"), "{sla}");
     }
 
     #[test]
@@ -19079,7 +19240,8 @@ mod tests {
             "fn main() -> i32 { let s = format!(\"a::b\"); for part in s.split(\"::\") { println!(\"{}\", part); } return 0; }",
         );
         assert!(sla.contains("fn rsa_str_split_collect_multi(s: Str, sep: Str) -> Vec<Str> {"), "{sla}");
-        assert!(sla.contains("let __s09_part_parts: Vec<Str> = rsa_str_split_collect_multi(Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) }, Str { ptr: STR_PTR(\"::\") as u64, len: STR_LEN(\"::\") });"), "{sla}");
+        assert!(sla.contains("let __s09_part_sep: Str = Str { ptr: STR_PTR(\"::\") as u64, len: STR_LEN(\"::\") };"), "{sla}");
+        assert!(sla.contains("rsa_str_index_of(__s09_part_src, __s09_part_sep, __s09_part_start)"), "{sla}");
         // muse 49557: byte-scan helper instead of the wrap extern.
         assert!(sla.contains("fn rsa_str_index_of(s: Str, ndl: Str, from: u64) -> i64 {"), "{sla}");
         assert!(!sla.contains("@import \"sla_std/wrap/string.sla\""), "{sla}");
@@ -19120,7 +19282,7 @@ mod tests {
         let sla = emit(
             "fn main() -> i32 { let s = format!(\"a\\nb\"); for part in s.split(\"\\n\") { println!(\"{}\", part); } return 0; }",
         );
-        assert!(sla.contains("rsa_str_split_collect(Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) }, str_from_rune(10))"), "{sla}");
+        assert!(sla.contains("let __s09_part_sep: Str = str_from_rune(10);"), "{sla}");
         assert!(!sla.contains("fn rsa_str_split_collect_multi("), "{sla}");
         // muse 49557: single-rune arm searches via the byte-scan
         // helper, so no wrap/string import.
@@ -19145,7 +19307,7 @@ mod tests {
         let sla = emit(
             "fn main() -> i32 { let s = format!(\"aéb\"); for part in s.split(\"é\") { println!(\"{}\", part); } return 0; }",
         );
-        assert!(sla.contains("rsa_str_split_collect(Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) }, Str { ptr: STR_PTR(\"é\") as u64, len: STR_LEN(\"é\") })"), "{sla}");
+        assert!(sla.contains("let __s09_part_sep: Str = Str { ptr: STR_PTR(\"é\") as u64, len: STR_LEN(\"é\") };"), "{sla}");
         assert!(!sla.contains("fn rsa_str_split_collect_multi("), "{sla}");
     }
 

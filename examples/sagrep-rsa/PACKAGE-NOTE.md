@@ -158,3 +158,12 @@ refreshed: 2026-12-12 17:09:21 CST on 25027, source dir /media/vdb/ruili/sagrep-
 - driver branch on sarust remote: rust2asm-memchr-49885 e98f08315813232cd4e831d7a7a11a6572bbf355 (ls-remote verified); lib 547/547
 - current readings per RESULT-49885.md: match15 15/15 + recursive 9/9 + -i 13/15 (2 registered DIFF) + prefix 14/14 + --files 8/8 + stdin 18/18 vs base + edge 105/105 vs base; 100MB plain output 2.526s (rg 0.217s, 11.6x), -i output 3.025s (rg 0.366s, 8.3x), plain -c 1.219s (rg 0.165s, 7.4x), stdin plain output 2.387s (rg 0.216s, 11.0x), same-round min of 5 under load 12.1-11.1; still slower than rg
 - excluded as before: corpora, binaries, *.o, caches
+
+## refresh10 (muse 49926)
+refreshed: 2026-12-12 18:17:27 CST on 25027, source dir /media/vdb/ruili/sagrep-rsa
+- sagrep.rsa replaced (scan/scan_folded split -> split_terminator): 860 lines, md5 880e3f1eb8a5d894770247ac9114932c
+- sagrep.sla replaced with emitted SLA from rust2asm-fused-split-contains-49926 d23dea9a829e7b43e7b44c2397befb8af9578148 (split_terminator surface + fused split+contains native form): 1611 lines, md5 f20580629f0456f0dffead79d76ed840
+- RESULT-49926.md added: 111 lines, md5 2e3ad15a81ab1a7e4bc4e72b7c4acb5f (fused split+contains record)
+- driver branch on sarust remote: rust2asm-fused-split-contains-49926 d23dea9a829e7b43e7b44c2397befb8af9578148 (ls-remote verified); lib 555/555
+- current readings per RESULT-49926.md: match15 15/15 + recursive 9/9 + -i 13/15 (2 registered DIFF) + prefix 14/14 + --files 8/8 + stdin 18/18 vs base + edge 105/105 vs base; 100MB plain output 2.125s (rg 0.266s, 8.0x), -i output 3.488s (rg 0.616s, 5.7x), plain -c 0.970s (rg 0.321s, 3.0x), same-round min of 5 under load 10.4-11.5; still slower than rg
+- excluded as before: corpora, binaries, *.o, caches

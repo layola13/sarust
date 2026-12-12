@@ -168,7 +168,7 @@ fn scan_folded(
     let mut lineno: i64 = 0;
     let mut offset: usize = 0;
     let mut out = std::io::BufWriter::new(std::io::stdout());
-    for fline in folded.split("\n") {
+    for fline in folded.split_terminator("\n") {
         lineno = lineno + 1;
         if fline.contains(pattern) {
             hits = hits + 1;
@@ -205,8 +205,10 @@ fn scan_folded(
 }
 
 // Returns the number of matching lines. Prints per the mode flags.
-// The trailing empty split part of a newline-terminated text can
-// never match a non-empty pattern, so one pass is enough.
+// split_terminator yields no trailing empty part for a
+// newline-terminated text (it could never match a non-empty
+// pattern anyway), so one pass is enough; the contains test
+// fuses into the loop (muse 49926).
 fn scan(
     text: String,
     pattern: &str,
@@ -232,7 +234,7 @@ fn scan(
     let mut hits: i64 = 0;
     let mut lineno: i64 = 0;
     let mut out = std::io::BufWriter::new(std::io::stdout());
-    for line in text.split("\n") {
+    for line in text.split_terminator("\n") {
         lineno = lineno + 1;
         if line.contains(pattern) {
             hits = hits + 1;

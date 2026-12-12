@@ -309,7 +309,7 @@ fn rsa_fs_read_dir(path: Str) -> Result<Vec<RsaDirEntry>, i32> {
 "#;
 
 /// Hand-lowered `std::io::read_to_string(std::io::stdin())` helper
-/// (muse 49029): chunked `sla_io_read` on the stdin handle until EOF
+/// (muse 49029): `sla_io_read` on the stdin handle until EOF
 /// (rd == 0) or error, accumulated into an owned Str. Error type is
 /// the SA_STD_ERR `i32` code. Probed on 25027 (probe49029 p9_stdin/
 /// p10_combo + helpers_probe: two lines read back verbatim, empty
@@ -317,33 +317,69 @@ fn rsa_fs_read_dir(path: Str) -> Result<Vec<RsaDirEntry>, i32> {
 /// (assign-through shape) hits an SLA CodegenError (probed
 /// helpers_probe first form), which is why the surface is the
 /// value-returning `std::io::read_to_string(std::io::stdin())` form,
-/// not `stdin().read_to_string(&mut s)`.
+/// not `stdin().read_to_string(&mut s)`. Perf (muse 49831): bulk
+/// accumulation -- reads land directly in a doubling `Vec<u64>`
+/// buffer (pre-sized with zero pushes, 64KiB first, index-copy on
+/// grow; a `&buf[0]` borrow live across the grow reassign is a
+/// BorrowConflict, probed), replacing the 4096-byte stack chunk +
+/// per-byte `Vec<u8>` push loop. The final `str_from_bytes` memcpy
+/// into the owned Str stays: a Str view over the Vec buffer would
+/// dangle, the Vec is freed/reused on return (probed q_vecdrop:
+/// 100000/100000 bytes clobbered after churn). Measured raw-shape
+/// on 25027: 32MB stdin read 0.352 -> 0.221s, 100MB 0.944 ->
+/// 0.697s (min of 5, load ~10.5). Semantics unchanged: EOF, empty
+/// input (Ok len 0) and the error code path are the old shapes.
 const STDIN_READ_HELPER: &str = r#"fn rsa_stdin_read_to_string() -> Result<Str, i32> {
     let h = sla_io_stdin();
-    let all: Vec<u8> = Vec::new();
-    let buf = [0u8; 4096];
+    let cap: u64 = 8192;
+    let buf: Vec<u64> = Vec::new();
+    let i: u64 = 0;
+    while i < cap {
+        buf.push(0);
+        i = i + 1;
+    }
+    let pos: u64 = 0;
     let err: i32 = 0;
     let done: u64 = 0;
     while done == 0 {
+        if pos == cap * 8 {
+            let ncap: u64 = cap * 2;
+            let nbuf: Vec<u64> = Vec::new();
+            let j: u64 = 0;
+            while j < ncap {
+                nbuf.push(0);
+                j = j + 1;
+            }
+            let w: u64 = 0;
+            while w < cap {
+                nbuf[w] = buf[w];
+                w = w + 1;
+            }
+            buf = nbuf;
+            cap = ncap;
+        };
+        let q = &buf[0];
+        let bp = q as u64;
+        let view = __slice_view(bp as ptr, cap * 8);
         let rd: u64 = 0;
-        let rc = sla_io_read(h, &buf[0], 4096, &rd);
+        let rc = sla_io_read(h, &view[pos], cap * 8 - pos, &rd);
         if rc != 0 {
             err = rc;
             done = 1;
         } else if rd == 0 {
             done = 1;
         } else {
-            let i: u64 = 0;
-            while i < rd {
-                all.push(buf[i]);
-                i = i + 1;
-            }
+            pos = pos + rd;
         };
     }
     if err != 0 {
         return Err(err);
     };
-    return Ok(str_from_bytes_v(all));
+    if pos == 0 {
+        return Ok(Str { ptr: 0, len: 0 });
+    };
+    let q2 = &buf[0];
+    return Ok(str_from_bytes(q2 as u64, pos));
 }
 "#;
 
@@ -408,6 +444,41 @@ const ASCII_LOWER_HELPER: &str = r#"fn rsa_str_ascii_lower(s: Str) -> Str {
         j = j + 1;
     }
     return out;
+}
+"#;
+
+/// String slice helper (muse 49831): `&s[lo..hi]` on a proven
+/// string lowers to this checked view -- the native Rust form,
+/// registered as the slice surface the -i single-pass scan needs
+/// (49710 legacy item, ruled in 49831). Bounds (`lo > hi`,
+/// `hi > len`) and UTF-8 char-boundary violations (a continuation
+/// byte 0x80..=0xBF at `lo` or `hi`) panic like rustc: PANIC
+/// code 32 (the SLA index-trap code, same as Vec index OOB,
+/// cluster 10) to stderr, exit 101 via `rsa_arith_panic`. The
+/// result is a zero-copy view over the receiver buffer, the same
+/// aliasing `.split()` parts already have; the lifetime side is
+/// not enforced by the frontend yet (same recorded gap as split
+/// parts). Open ranges (`s[..hi]`, `s[lo..]`, `s[..]`) are not
+/// parsed yet and stay loudly rejected; Vec slicing is not this
+/// surface (a non-string receiver is rejected at lowering).
+const STR_SLICE_HELPER: &str = r#"fn rsa_str_slice(s: Str, lo: u64, hi: u64) -> Str {
+    if lo > hi || hi > s.len {
+        rsa_arith_panic(STR_PTR("PANIC: code=32\n"), STR_LEN("PANIC: code=32\n"));
+    };
+    let view = __slice_view(s.ptr as ptr, s.len);
+    if lo < s.len {
+        let b = view[lo];
+        if b >= 128 && b <= 191 {
+            rsa_arith_panic(STR_PTR("PANIC: code=32\n"), STR_LEN("PANIC: code=32\n"));
+        };
+    };
+    if hi < s.len {
+        let b2 = view[hi];
+        if b2 >= 128 && b2 <= 191 {
+            rsa_arith_panic(STR_PTR("PANIC: code=32\n"), STR_LEN("PANIC: code=32\n"));
+        };
+    };
+    return str_slice(s, lo, hi);
 }
 "#;
 
@@ -1107,14 +1178,14 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
         // STR_PTR/STR_LEN macros, which arrive via sa_std/string.sa.
         out.push_str("@import \"sa_std/string.sa\"\n");
     }
-    if cx.uses_arith_div || cx.uses_arith_rem || !cx.index_elem_tys.is_empty() || cx.uses_bufwriter {
+    if cx.uses_arith_div || cx.uses_arith_rem || !cx.index_elem_tys.is_empty() || cx.uses_bufwriter || cx.uses_str_slice {
         // Cluster 7 closing (muse 47039): the arith panic helper
         // needs sa_io_write_all/sa_io_stderr (io.sai), sa_sys_exit
         // (os/process.sai) and the STR_PTR/STR_LEN macros
         // (string.sa, unless already imported above). Cluster 10
         // (muse 47092) reuses the same path for index OOB (code 32).
         out.push_str("@import \"sa_std/io/io.sai\"\n");
-        if cx.uses_arith_div || cx.uses_arith_rem || !cx.index_elem_tys.is_empty() {
+        if cx.uses_arith_div || cx.uses_arith_rem || !cx.index_elem_tys.is_empty() || cx.uses_str_slice {
             out.push_str("@import \"sa_std/os/process.sai\"\n");
         }
         if !cx.uses_str_view {
@@ -1153,7 +1224,7 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     if cx.uses_print || cx.uses_args || cx.uses_args_collect || cx.uses_format || cx.uses_option || cx.uses_result
         || cx.uses_vec || cx.uses_str || cx.uses_str_view || cx.uses_str_wrap
         || cx.uses_arith_div || cx.uses_arith_rem || cx.uses_fs_read || cx.uses_fs_read_dir || cx.uses_stdin_read || cx.uses_bufwriter
-        || !cx.index_elem_tys.is_empty()
+        || cx.uses_str_slice || !cx.index_elem_tys.is_empty()
         || !pkg_imports.is_empty()
     {
         out.push('\n');
@@ -1188,6 +1259,12 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
         // muse 49416: `.to_ascii_lowercase()` lowers to the fold
         // helper `rsa_str_ascii_lower` (see ASCII_LOWER_HELPER).
         out.push_str(ASCII_LOWER_HELPER);
+        out.push('\n');
+    }
+    if cx.uses_str_slice {
+        // muse 49831: `&s[lo..hi]` lowers to the checked slice
+        // helper (see STR_SLICE_HELPER).
+        out.push_str(STR_SLICE_HELPER);
         out.push('\n');
     }
     if cx.uses_index_of {
@@ -1244,7 +1321,7 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
             out.push('\n');
         }
     }
-    if cx.uses_arith_div || cx.uses_arith_rem || !cx.index_elem_tys.is_empty() {
+    if cx.uses_arith_div || cx.uses_arith_rem || !cx.index_elem_tys.is_empty() || cx.uses_str_slice {
         // Cluster 7 closing (muse 47039): the shared panic path,
         // emitted once whenever any arith helper is present; SLA
         // accepts unused fns. Cluster 10 (muse 47092) reuses it
@@ -2571,6 +2648,10 @@ pub(crate) struct Cx {
     /// fold helper `rsa_str_ascii_lower` must be emitted (see
     /// `ASCII_LOWER_HELPER`).
     uses_ascii_lower: bool,
+    /// Set when a string slice `&s[lo..hi]` is used (muse 49831):
+    /// the checked helper `rsa_str_slice` must be emitted (see
+    /// `STR_SLICE_HELPER`), plus the arith-panic imports it needs.
+    uses_str_slice: bool,
     /// Set when `.contains()` or a non-empty `.split()` is used
     /// (muse 49557): the byte-scan helper `rsa_str_index_of` must
     /// be emitted (see `INDEX_OF_HELPER`).
@@ -2708,6 +2789,7 @@ impl Cx {
             uses_str_wrap: false,
             uses_trim: false,
             uses_ascii_lower: false,
+            uses_str_slice: false,
             uses_index_of: false,
             uses_bufwriter: false,
             uses_split: false,
@@ -2959,7 +3041,7 @@ impl Cx {
     ) -> RsaResult<()> {
         if matches!(
             name,
-            "i32" | "i64" | "u32" | "u64" | "bool" | "char" | "String" | "str" | "Vec" | "Option" | "Result"
+            "i32" | "i64" | "u32" | "u64" | "usize" | "bool" | "char" | "String" | "str" | "Vec" | "Option" | "Result"
         ) {
             return Err(RsaError::lower(format!(
                 "type alias '{name}' shadows a built-in type name in module '{}'",
@@ -4550,6 +4632,15 @@ impl Cx {
             Expr::Field { recv, .. } => self.scan_expr(recv),
             Expr::Index { recv, idx } => {
                 self.uses_vec = true;
+                // muse 49831: a range index is the string-slice
+                // surface (superset: lowering rejects a
+                // non-string receiver loudly, the scan only has
+                // to cover what lowering emits).
+                if matches!(idx.as_ref(), Expr::Range(..)) {
+                    self.uses_str_slice = true;
+                    self.uses_str = true;
+                    self.uses_str_view = true;
+                }
                 self.scan_expr(recv);
                 self.scan_expr(idx);
             }
@@ -4673,6 +4764,11 @@ fn map_ty_d(ty: &str, ctx: &str, cur: &[String], cx: &Cx, depth: usize) -> RsaRe
     // into bare `str` and fail.
     match norm.as_str() {
         "i32" | "i64" | "u32" | "u64" | "bool" => return Ok(norm),
+        // muse 49831: `usize` is the native index/length type
+        // (`.len()` already infers it in typeck); on the 64-bit
+        // target it maps to SLA `u64`, the same width
+        // `int_ty_info` already records for it.
+        "usize" => return Ok("u64".to_string()),
         // PLAN.md §2: String -> Str. &str / &String params map to
         // Str the same way (M4 s05f: a &String value is the Str view).
         "String" | "&str" | "&String" => return Ok("Str".to_string()),
@@ -4777,7 +4873,7 @@ fn map_ty_d(ty: &str, ctx: &str, cur: &[String], cx: &Cx, depth: usize) -> RsaRe
 }
 
 fn is_int_ty(ty: &str) -> bool {
-    matches!(ty, "i32" | "i64" | "u32" | "u64")
+    matches!(ty, "i32" | "i64" | "u32" | "u64" | "usize")
 }
 
 /// All names bound inside a fn body (`let`, params, `for` vars,
@@ -5143,6 +5239,24 @@ fn expr_str_kind(
             } else {
                 None
             }
+        }
+        // muse 49831: a string slice `s[lo..hi]` / `&s[lo..hi]`
+        // on a proven string yields a Str view (see
+        // STR_SLICE_HELPER). A range index on an unproven
+        // receiver yields no kind; the lowering rejects it.
+        Expr::Index { recv, idx } if matches!(idx.as_ref(), Expr::Range(..)) => {
+            if expr_str_kind(recv, local_strs, cur, cx).is_some() {
+                Some(StrKind::Str)
+            } else {
+                None
+            }
+        }
+        Expr::Ref { mutable, inner }
+            if !mutable
+                && matches!(inner.as_ref(), Expr::Index { idx, .. }
+                    if matches!(idx.as_ref(), Expr::Range(..))) =>
+        {
+            expr_str_kind(inner, local_strs, cur, cx)
         }
         // M4 (s05f): `&m` of a raw String IS the Str view, so the
         // borrow expression has Str kind. `&mut` of a String has no
@@ -7101,6 +7215,15 @@ impl<'a> BorrowPass<'a> {
         live: &HashMap<String, BorrowBind>,
     ) -> RsaResult<Option<(Place, bool)>> {
         if !mutable {
+            // muse 49831: `&s[lo..hi]` is a Str view, not a
+            // borrow (mirrors the lowering Ref arm).
+            if matches!(inner, Expr::Index { idx, .. }
+                if matches!(idx.as_ref(), Expr::Range(..)))
+                && expr_str_kind(inner, self.str_kinds, self.cur, self.cx)
+                    == Some(StrKind::Str)
+            {
+                return Ok(None);
+            }
             match expr_str_kind(inner, self.str_kinds, self.cur, self.cx) {
                 Some(StrKind::Raw | StrKind::RawBuf) => return Ok(None),
                 Some(StrKind::Str) => {
@@ -7764,9 +7887,15 @@ impl<'a> BorrowPass<'a> {
     fn expr_contains_escaping_borrow(&self, e: &Expr, in_call_arg: bool) -> bool {
         match e {
             Expr::Ref { mutable, inner } => {
+                // muse 49831: a string slice view is not an
+                // escaping borrow, same as a raw-String view.
                 let is_view = !mutable
-                    && expr_str_kind(inner, self.str_kinds, self.cur, self.cx)
-                        .is_some_and(StrKind::is_raw);
+                    && (expr_str_kind(inner, self.str_kinds, self.cur, self.cx)
+                        .is_some_and(StrKind::is_raw)
+                        || (matches!(inner.as_ref(), Expr::Index { idx, .. }
+                            if matches!(idx.as_ref(), Expr::Range(..)))
+                            && expr_str_kind(inner, self.str_kinds, self.cur, self.cx)
+                                == Some(StrKind::Str)));
                 if !is_view && !in_call_arg {
                     return true;
                 }
@@ -15824,11 +15953,38 @@ fn lower_expr(
             };
             Ok(format!("{r}.{name}"))
         }
-        Expr::Index { recv, idx } => Ok(format!(
-            "{}[{}]",
-            lower_expr(recv, in_main, fname, ret_ty, cur, locals, local_strs, cx)?,
-            lower_expr(idx, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
-        )),
+        Expr::Index { recv, idx } => {
+            // muse 49831: a range index on a proven string is
+            // the slice surface `&s[lo..hi]` (the bare `s[lo..hi]`
+            // form lowers to the same Str view; native Rust
+            // needs the `&` or a method receiver, typeck owns
+            // that distinction). Bounds/boundary checks live in
+            // `rsa_str_slice`. A range index on anything else
+            // (Vec slicing) is not in the slice yet.
+            if let Expr::Range(lo, hi) = idx.as_ref() {
+                let kind = match expr_str_kind(recv, local_strs, cur, cx) {
+                    Some(k) => k,
+                    None => {
+                        return Err(RsaError::lower(format!(
+                            "in fn '{fname}': range slicing `s[lo..hi]` needs a proven string receiver (bind it from a string literal, `format!`, or an annotated `String`/`&str` first); Vec slicing has no lowering in v1 (muse 49831)"
+                        )));
+                    }
+                };
+                let view = str_view_expr(
+                    recv, kind, "[lo..hi]", in_main, fname, ret_ty, cur, locals, local_strs, cx,
+                )?;
+                return Ok(format!(
+                    "rsa_str_slice({view}, ({}) as u64, ({}) as u64)",
+                    lower_expr(lo, in_main, fname, ret_ty, cur, locals, local_strs, cx)?,
+                    lower_expr(hi, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
+                ));
+            }
+            Ok(format!(
+                "{}[{}]",
+                lower_expr(recv, in_main, fname, ret_ty, cur, locals, local_strs, cx)?,
+                lower_expr(idx, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
+            ))
+        }
         Expr::Ref { mutable, inner } => {
             // D-IMPL-4-G3 (muse 43317): a split iterator cannot be
             // borrowed (`&it` / `&mut it`): it is not a value. (The
@@ -15846,6 +16002,15 @@ fn lower_expr(
             // borrow — the view is taken of the inner value here, so
             // let-init / call-arg / return sites all see it.
             if !mutable {
+                // muse 49831: `&s[lo..hi]` -- the slice lowering
+                // already yields the Str view, so the borrow is
+                // the value itself (like `&raw` below).
+                if matches!(inner.as_ref(), Expr::Index { idx, .. }
+                    if matches!(idx.as_ref(), Expr::Range(..)))
+                    && expr_str_kind(inner, local_strs, cur, cx) == Some(StrKind::Str)
+                {
+                    return lower_expr(inner, in_main, fname, ret_ty, cur, locals, local_strs, cx);
+                }
                 if expr_str_kind(inner, local_strs, cur, cx).is_some_and(StrKind::is_raw) {
                     return lower_str_view_arg(
                         inner, in_main, fname, ret_ty, cur, locals, local_strs, cx,
@@ -17124,6 +17289,34 @@ mod tests {
         assert!(sla.contains("@import \"sla_std/wrap/io.sla\""), "{sla}");
         assert!(sla.contains("fn rsa_stdin_read_to_string() -> Result<Str, i32>"), "{sla}");
         assert!(sla.contains("let r = rsa_stdin_read_to_string();"), "{sla}");
+        // muse 49831: bulk accumulation -- doubling Vec<u64>
+        // direct-read buffer, no per-byte push loop.
+        assert!(sla.contains("let buf: Vec<u64> = Vec::new();"), "{sla}");
+        assert!(sla.contains("sla_io_read(h, &view[pos], cap * 8 - pos, &rd)"), "{sla}");
+        assert!(!sla.contains("all.push(buf[i])"), "{sla}");
+    }
+
+    #[test]
+    fn emits_string_slice_with_checked_helper() {
+        // muse 49831: `&s[lo..hi]` on a proven string lowers to
+        // the checked slice helper; `usize` maps to u64.
+        let sla = emit(
+            "fn take(text: String) -> i32 { let mut offset: usize = 0; let oline = &text[offset..offset + 3]; println!(\"{}\", oline); offset = offset + 4; return 0; } fn main() -> i32 { return take(format!(\"{}\", \"abcdef\")); }",
+        );
+        assert!(sla.contains("fn rsa_str_slice(s: Str, lo: u64, hi: u64) -> Str"), "{sla}");
+        assert!(sla.contains("rsa_str_slice(text, (offset) as u64, ((offset + 3)) as u64)"), "{sla}");
+        assert!(sla.contains("let offset: u64 = 0;"), "{sla}");
+        assert!(sla.contains("PANIC: code=32"), "{sla}");
+        assert!(sla.contains("@import \"sa_std/os/process.sai\""), "{sla}");
+    }
+
+    #[test]
+    fn rejects_range_slice_on_unproven_receiver() {
+        // muse 49831: Vec slicing / unproven receivers stay loud.
+        let err = emit_err(
+            "fn main() -> i32 { let v: Vec<i32> = Vec::new(); let t = &v[0..1]; return 0; }",
+        );
+        assert!(err.contains("E0277"), "{err}");
     }
 
     #[test]

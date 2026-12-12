@@ -738,7 +738,12 @@ const INDEX_OF_HELPER: &str = r#"fn rsa_str_index_of(s: Str, ndl: Str, from: u64
 /// (measured 32MB in 32-line blocks 7.3s, 256-line blocks 49.3s,
 /// vs 2.2s per-line println, muse 49623 probes). The writer is
 /// two synthetic bindings (the split-iterator shape): a
-/// pre-sized `Vec<u8>` (8192 zero bytes pushed once, the native BufWriter default capacity) and a
+/// pre-sized `Vec<u64>` (1024 zero words pushed once = the native
+/// BufWriter 8192-byte default capacity; word pushes because the
+/// muse 50531 decomposition measured per-file construction at
+/// 8192 byte pushes ~1.5-2.0s/5000 writers vs 1024 word pushes
+/// ~0.13s, whole per-file write+flush 0.32s vs 2.0s -- the
+/// largest term of the small-file cells) and a
 /// position. Append is index assignment into the pre-sized
 /// buffer, not `push` (measured 32MB append+flush 0.94s total
 /// incl. read/split vs 1.59s for the push/pop shape and 2.19s
@@ -768,16 +773,16 @@ const INDEX_OF_HELPER: &str = r#"fn rsa_str_index_of(s: Str, ndl: Str, from: u64
 /// in the subset instead of `io::Result<()>` (write errors are
 /// not surfaced; `sa_io_write_all` status is dropped, like
 /// `sa_print_bytes` on the println path).
-const BUFWRITER_HELPER: &str = r#"fn rsa_buf_new() -> Vec<u8> {
-    let buf: Vec<u8> = Vec::new();
+const BUFWRITER_HELPER: &str = r#"fn rsa_buf_new() -> Vec<u64> {
+    let buf: Vec<u64> = Vec::new();
     let i: u64 = 0;
-    while i < 8192 {
+    while i < 1024 {
         buf.push(0);
         i = i + 1;
     }
     return buf;
 }
-fn rsa_buf_flush(buf: &Vec<u8>, pos: &i64) {
+fn rsa_buf_flush(buf: &Vec<u64>, pos: &i64) {
     if (*pos) > 0 {
         let q = &buf[0];
         let bp = q as u64;
@@ -785,7 +790,7 @@ fn rsa_buf_flush(buf: &Vec<u8>, pos: &i64) {
         *pos = 0;
     };
 }
-fn rsa_buf_write(buf: &Vec<u8>, pos: &i64, s: Str) {
+fn rsa_buf_write(buf: &Vec<u64>, pos: &i64, s: Str) {
     if (*pos) + s.len as i64 > 8192 {
         rsa_buf_flush(buf, pos);
     };
@@ -813,7 +818,7 @@ fn rsa_buf_write(buf: &Vec<u8>, pos: &i64, s: Str) {
     }
     *pos = (*pos) + s.len as i64;
 }
-fn rsa_buf_write_ln(buf: &Vec<u8>, pos: &i64, s: Str) {
+fn rsa_buf_write_ln(buf: &Vec<u64>, pos: &i64, s: Str) {
     if (*pos) + s.len as i64 + 1 > 8192 {
         rsa_buf_flush(buf, pos);
     };
@@ -843,20 +848,22 @@ fn rsa_buf_write_ln(buf: &Vec<u8>, pos: &i64, s: Str) {
     dv[s.len] = 10;
     *pos = (*pos) + s.len as i64 + 1;
 }
-fn rsa_buf_push_byte(buf: &Vec<u8>, pos: &i64, b: u8) {
+fn rsa_buf_push_byte(buf: &Vec<u64>, pos: &i64, b: u8) {
     if (*pos) >= 8192 {
         rsa_buf_flush(buf, pos);
     };
-    buf[(*pos) as u64] = b;
+    let q = &buf[0];
+    let dv = __slice_view((q as u64) as ptr, 8192);
+    dv[(*pos) as u64] = b;
     *pos = (*pos) + 1;
 }
-fn rsa_buf_write_u64(buf: &Vec<u8>, pos: &i64, v: u64) {
+fn rsa_buf_write_u64(buf: &Vec<u64>, pos: &i64, v: u64) {
     if v >= 10 {
         rsa_buf_write_u64(buf, pos, v / 10);
     };
     rsa_buf_push_byte(buf, pos, (48 + (v % 10)) as u8);
 }
-fn rsa_buf_write_i64(buf: &Vec<u8>, pos: &i64, v: i64) {
+fn rsa_buf_write_i64(buf: &Vec<u64>, pos: &i64, v: i64) {
     if v < 0 {
         rsa_buf_push_byte(buf, pos, 45);
         rsa_buf_write_u64(buf, pos, (0 - (v + 1)) as u64 + 1);
@@ -864,13 +871,74 @@ fn rsa_buf_write_i64(buf: &Vec<u8>, pos: &i64, v: i64) {
         rsa_buf_write_u64(buf, pos, v as u64);
     };
 }
-fn rsa_buf_write_u64_ln(buf: &Vec<u8>, pos: &i64, v: u64) {
+fn rsa_buf_write_u64_ln(buf: &Vec<u64>, pos: &i64, v: u64) {
     rsa_buf_write_u64(buf, pos, v);
     rsa_buf_push_byte(buf, pos, 10);
 }
-fn rsa_buf_write_i64_ln(buf: &Vec<u8>, pos: &i64, v: i64) {
+fn rsa_buf_write_i64_ln(buf: &Vec<u64>, pos: &i64, v: i64) {
     rsa_buf_write_i64(buf, pos, v);
     rsa_buf_push_byte(buf, pos, 10);
+}
+"#;
+
+/// Direct-stdout piece helpers (muse 50531): statement
+/// `println!`/`print!` with plain `{}` holes over provable pieces
+/// (literal / string local / integer) append piece by piece
+/// straight to stdout instead of building a `format!` temp and
+/// printing it -- the `-c` count line `println!("{}:{}", name,
+/// hits)` measured ~0.40-0.70s/5000 lines through format+println
+/// vs ~0.22s piece-wise (integer rendered into a 4-word scratch
+/// and written once; per-digit writes measured slower than the
+/// format route). Bytes and order are unchanged; the write
+/// granularity is one `sa_io_write_all` per piece instead of one
+/// per line (the subset has no threads to interleave with, and
+/// write status is dropped exactly as on the println path).
+/// Non-plain specs and unprovable argument shapes keep the
+/// format! route, so semantics never depend on this lowering.
+const OUT_PRINT_HELPER: &str = r#"fn rsa_out_write(s: Str) {
+    sa_io_write_all(sa_io_stdout(), s.ptr as ptr, s.len);
+}
+fn rsa_out_write_ln(s: Str) {
+    rsa_out_write(s);
+    sa_io_write_all(sa_io_stdout(), STR_PTR("\n") as ptr, 1);
+}
+fn rsa_out_u64(v: u64) {
+    let buf: Vec<u64> = Vec::new();
+    buf.push(0);
+    buf.push(0);
+    buf.push(0);
+    buf.push(0);
+    let q = &buf[0];
+    let dv = __slice_view((q as u64) as ptr, 32);
+    let n: u64 = v;
+    let p: u64 = 32;
+    if n == 0 {
+        p = 31;
+        dv[p] = 48;
+    } else {
+        while n > 0 {
+            p = p - 1;
+            dv[p] = (48 + (n % 10)) as u8;
+            n = n / 10;
+        }
+    };
+    sa_io_write_all(sa_io_stdout(), ((q as u64) + p) as ptr, 32 - p);
+}
+fn rsa_out_i64(v: i64) {
+    if v < 0 {
+        sa_io_write_all(sa_io_stdout(), STR_PTR("-") as ptr, 1);
+        rsa_out_u64((0 - (v + 1)) as u64 + 1);
+    } else {
+        rsa_out_u64(v as u64);
+    };
+}
+fn rsa_out_u64_ln(v: u64) {
+    rsa_out_u64(v);
+    sa_io_write_all(sa_io_stdout(), STR_PTR("\n") as ptr, 1);
+}
+fn rsa_out_i64_ln(v: i64) {
+    rsa_out_i64(v);
+    sa_io_write_all(sa_io_stdout(), STR_PTR("\n") as ptr, 1);
 }
 "#;
 
@@ -1425,7 +1493,7 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
         // STR_PTR/STR_LEN macros, which arrive via sa_std/string.sa.
         out.push_str("@import \"sa_std/string.sa\"\n");
     }
-    if cx.uses_arith_div || cx.uses_arith_rem || !cx.index_elem_tys.is_empty() || cx.uses_bufwriter || cx.uses_str_slice {
+    if cx.uses_arith_div || cx.uses_arith_rem || !cx.index_elem_tys.is_empty() || cx.uses_bufwriter || cx.uses_out_print || cx.uses_str_slice {
         // Cluster 7 closing (muse 47039): the arith panic helper
         // needs sa_io_write_all/sa_io_stderr (io.sai), sa_sys_exit
         // (os/process.sai) and the STR_PTR/STR_LEN macros
@@ -1470,7 +1538,7 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     }
     if cx.uses_print || cx.uses_args || cx.uses_args_collect || cx.uses_format || cx.uses_option || cx.uses_result
         || cx.uses_vec || cx.uses_str || cx.uses_str_view || cx.uses_str_wrap
-        || cx.uses_arith_div || cx.uses_arith_rem || cx.uses_fs_read || cx.uses_fs_read_dir || cx.uses_stdin_read || cx.uses_bufwriter
+        || cx.uses_arith_div || cx.uses_arith_rem || cx.uses_fs_read || cx.uses_fs_read_dir || cx.uses_stdin_read || cx.uses_bufwriter || cx.uses_out_print
         || cx.uses_str_slice || !cx.index_elem_tys.is_empty()
         || !pkg_imports.is_empty()
     {
@@ -1528,6 +1596,12 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     if cx.uses_bufwriter {
         // muse 49623: batch-output helpers (see BUFWRITER_HELPER).
         out.push_str(BUFWRITER_HELPER);
+        out.push('\n');
+    }
+    if cx.uses_out_print {
+        // muse 50531: direct-stdout piece helpers (see
+        // OUT_PRINT_HELPER).
+        out.push_str(OUT_PRINT_HELPER);
         out.push('\n');
     }
     if cx.uses_split {
@@ -2936,6 +3010,11 @@ pub(crate) struct Cx {
     /// `std::io::BufWriter::new(std::io::stdout())` / `write!` /
     /// `writeln!` / `.flush()` (see `BUFWRITER_HELPER`).
     uses_bufwriter: bool,
+    /// Set when `println!`/`print!` is used (muse 50531): plain
+    /// pieces may lower to the direct-stdout helpers (see
+    /// `OUT_PRINT_HELPER`); the scan is a superset, non-plain
+    /// shapes keep the format! route and leave them unused.
+    uses_out_print: bool,
     /// Set when a `.split()` with a single-rune separator is used
     /// (D-IMPL-4, muse 42833): the desugar helper
     /// `rsa_str_split_collect` must be emitted (see `SPLIT_HELPER`).
@@ -3082,6 +3161,7 @@ impl Cx {
             uses_str_slice: false,
             uses_index_of: false,
             uses_bufwriter: false,
+            uses_out_print: false,
             uses_split: false,
             uses_split_multi: false,
             uses_split_empty: false,
@@ -4554,6 +4634,19 @@ impl Cx {
             Expr::BuiltinPrint { name, args } => {
                 if name == "println" || name == "format" {
                     self.uses_print = true;
+                }
+                // Direct-stdout pieces (muse 50531): statement
+                // println!/print! with plain holes lower to the
+                // rsa_out_* helpers, which need io.sai
+                // (sa_io_write_all/sa_io_stdout), str.sla (Str),
+                // string.sa (STR_PTR/STR_LEN views) and the Vec
+                // import (integer scratch). Superset: non-plain
+                // shapes keep the format! route.
+                if name == "println" || name == "print" {
+                    self.uses_out_print = true;
+                    self.uses_str = true;
+                    self.uses_str_view = true;
+                    self.uses_vec = true;
                 }
                 // Batch output (muse 49623): write!/writeln! into a
                 // BufWriter lower to the rsa_buf_* helpers, which
@@ -6772,16 +6865,18 @@ fn needs_str_temp(e: &Expr, kinds: &HashMap<String, StrKind>, cur: &[String], cx
     !matches!(e, Expr::Str(_) | Expr::Path(_)) && expr_str_kind(e, kinds, cur, cx).is_some()
 }
 
-/// Batch output (muse 49623): piece-wise append statements for a
-/// statement `write!(out, fmt, args)` / `writeln!(..)` whose
-/// format is plain `{}` holes over provable pieces (literal /
-/// string local / integer local-or-literal-or-cast). Returns
-/// None for any other shape; the caller falls back to the
-/// format! temp route, so semantics never depend on this
-/// optimization. Integer pieces render straight into the
-/// buffer (rsa_buf_write_i64/u64) instead of through the SLA
-/// fmt runtime's integer formatting.
-fn bufwriter_pieces(
+/// Piece-wise output statements for a statement `write!(out,
+/// fmt, args)` / `writeln!(..)` (batch output, muse 49623) or
+/// `println!(fmt, args)` / `print!(..)` (direct stdout, muse
+/// 50531) whose format is plain `{}` holes over provable pieces
+/// (literal / string local / integer local-or-literal-or-cast).
+/// Returns None for any other shape; the caller falls back to
+/// the format! temp route, so semantics never depend on this
+/// optimization. Integer pieces render straight into the buffer
+/// (rsa_buf_write_i64/u64) or the stdout scratch
+/// (rsa_out_i64/u64) instead of through the SLA fmt runtime's
+/// integer formatting.
+fn fmt_pieces(
     name: &str,
     args: &[Expr],
     kinds: &HashMap<String, StrKind>,
@@ -6789,30 +6884,45 @@ fn bufwriter_pieces(
     cur: &[String],
     cx: &Cx,
 ) -> Option<Vec<Stmt>> {
-    let writer = args.first()?.clone();
-    if !matches!(&writer, Expr::Path(_)) {
-        return None;
-    }
-    let fmt = match args.get(1) {
+    let writer: Option<Expr> = if matches!(name, "write" | "writeln") {
+        let w = args.first()?.clone();
+        if !matches!(&w, Expr::Path(_)) {
+            return None;
+        }
+        Some(w)
+    } else {
+        None
+    };
+    let fmt_at = if writer.is_some() { 1 } else { 0 };
+    let fmt = match args.get(fmt_at) {
         Some(Expr::Str(f)) => f.clone(),
         _ => return None,
     };
     let segs = parse_fmt(&fmt, "<write>").ok()?;
-    let rest = &args[2..];
+    let rest = &args[fmt_at + 1..];
     let mut implicit: usize = 0;
     let mut used: Vec<bool> = vec![false; rest.len()];
     let mut out: Vec<Stmt> = Vec::new();
+    let (str_name, int_name, uint_name) = if writer.is_some() {
+        ("write_str", "write_int", "write_uint")
+    } else {
+        ("out_str", "out_int", "out_uint")
+    };
     let push = |out: &mut Vec<Stmt>, internal: &str, value: Expr| {
+        let piece_args = match &writer {
+            Some(w) => vec![w.clone(), value],
+            None => vec![value],
+        };
         out.push(Stmt::Expr(Expr::BuiltinPrint {
             name: internal.to_string(),
-            args: vec![writer.clone(), value],
+            args: piece_args,
         }));
     };
     for seg in &segs {
         match seg {
             FmtSeg::Lit(text) => {
                 if !text.is_empty() {
-                    push(&mut out, "write_str", Expr::Str(text.clone()));
+                    push(&mut out, str_name, Expr::Str(text.clone()));
                 }
             }
             FmtSeg::Hole { arg, spec, .. } => {
@@ -6834,25 +6944,27 @@ fn bufwriter_pieces(
                     FmtArgRef::Named(nm) => Expr::Path(nm.clone()),
                 };
                 match &resolved {
-                    Expr::Str(_) => push(&mut out, "write_str", resolved),
+                    Expr::Str(_) => push(&mut out, str_name, resolved),
                     Expr::Path(_)
                         if expr_str_kind(&resolved, kinds, cur, cx).is_some() =>
                     {
-                        push(&mut out, "write_str", resolved)
+                        push(&mut out, str_name, resolved)
                     }
-                    Expr::Path(_) | Expr::Int(_) | Expr::Cast(_, _) | Expr::Unary(_, _) => {
+                    Expr::Path(_) | Expr::Int(_) | Expr::Cast(_, _) | Expr::Unary(_, _)
+                        if piece_int_expr(&resolved) =>
+                    {
                         let ty = infer_expr_ty(&resolved, tys, cur, cx)?;
                         let norm = norm_ty(&ty);
                         if matches!(
                             norm.as_str(),
                             "i8" | "i16" | "i32" | "i64" | "isize"
                         ) {
-                            push(&mut out, "write_int", resolved)
+                            push(&mut out, int_name, resolved)
                         } else if matches!(
                             norm.as_str(),
                             "u8" | "u16" | "u32" | "u64" | "usize"
                         ) {
-                            push(&mut out, "write_uint", resolved)
+                            push(&mut out, uint_name, resolved)
                         } else {
                             return None;
                         }
@@ -6865,22 +6977,48 @@ fn bufwriter_pieces(
     if used.iter().any(|u| !u) {
         return None;
     }
-    if name == "writeln" {
+    if matches!(name, "writeln" | "println") {
         // muse 50061: the newline folds into the last piece
-        // (writeln_str / writeln_int / writeln_uint) instead of
-        // a separate "\n" append call per line.
+        // (writeln_str / writeln_int / writeln_uint, or the
+        // out_*_ln forms) instead of a separate "\n" append
+        // call per line.
         match out.last_mut() {
             Some(Stmt::Expr(Expr::BuiltinPrint { name: last, .. })) => {
                 *last = match last.as_str() {
                     "write_int" => "writeln_int".to_string(),
                     "write_uint" => "writeln_uint".to_string(),
+                    "out_int" => "out_int_ln".to_string(),
+                    "out_uint" => "out_uint_ln".to_string(),
+                    "out_str" => "out_str_ln".to_string(),
                     _ => "writeln_str".to_string(),
                 };
             }
-            _ => push(&mut out, "writeln_str", Expr::Str(String::new())),
+            _ => push(
+                &mut out,
+                if writer.is_some() {
+                    "writeln_str"
+                } else {
+                    "out_str_ln"
+                },
+                Expr::Str(String::new()),
+            ),
         }
+    } else if out.is_empty() && writer.is_none() {
+        // `print!("")` still needs one (empty) piece statement.
+        push(&mut out, str_name, Expr::Str(String::new()));
     }
     Some(out)
+}
+
+/// An integer piece expression with no side effects to duplicate
+/// or reorder: a local, a literal, or a cast/negation chain of
+/// those (positional/named holes may repeat an argument).
+fn piece_int_expr(e: &Expr) -> bool {
+    match e {
+        Expr::Path(_) | Expr::Int(_) => true,
+        Expr::Cast(x, _) | Expr::Unary(_, x) => piece_int_expr(x),
+        _ => false,
+    }
 }
 
 fn hoist_str_views(f: &mut FnItem, cur: &[String], cx: &Cx) {
@@ -6966,10 +7104,30 @@ fn hoist_stmts(
                 // The format! result must be bound exactly once (a
                 // direct view would evaluate it twice, S05).
                 if let Expr::BuiltinPrint { name, args } = e {
-                    if name.as_str() == "print" {
+                    if matches!(name.as_str(), "print" | "println") {
                         for a in args.iter_mut() {
                             hoist_expr(a, Some(&mut sink), ret_is_str, cur, cx, kinds, tys, taken, next);
                         }
+                        // Direct-stdout pieces (muse 50531): plain
+                        // holes over provable pieces write straight
+                        // to stdout; anything else keeps the
+                        // format! route below (print!) or the
+                        // cluster-6 desugar (println!).
+                        if let Some(mut pieces) =
+                            fmt_pieces(name.as_str(), args, kinds, tys, cur, cx)
+                        {
+                            match pieces.pop() {
+                                Some(Stmt::Expr(last)) => {
+                                    sink.extend(pieces);
+                                    *e = last;
+                                }
+                                _ => {
+                                    hoist_expr(e, Some(&mut sink), ret_is_str, cur, cx, kinds, tys, taken, next);
+                                }
+                            }
+                        } else if name.as_str() == "println" {
+                            hoist_expr(e, Some(&mut sink), ret_is_str, cur, cx, kinds, tys, taken, next);
+                        } else {
                         let tname = fresh_view_temp(taken, next);
                         let fmt_args = std::mem::take(args);
                         sink.push(Stmt::Let {
@@ -6985,6 +7143,7 @@ fn hoist_stmts(
                             name: "print_str".to_string(),
                             args: vec![Expr::Path(tname)],
                         };
+                        }
                     } else if matches!(name.as_str(), "write" | "writeln") && args.len() >= 2 {
                         // Batch output (muse 49623): statement
                         // `write!(out, fmt, args)` / `writeln!(..)`
@@ -7001,7 +7160,7 @@ fn hoist_stmts(
                             hoist_expr(a, Some(&mut sink), ret_is_str, cur, cx, kinds, tys, taken, next);
                         }
                         if let Some(mut pieces) =
-                            bufwriter_pieces(name.as_str(), args, kinds, tys, cur, cx)
+                            fmt_pieces(name.as_str(), args, kinds, tys, cur, cx)
                         {
                             // muse 50061: the last piece IS the
                             // statement; the old empty write_str
@@ -14992,7 +15151,7 @@ fn lower_stmt(
                     let buf = bufwriter_buf_name(name);
                     let pos = bufwriter_pos_name(name);
                     return Ok(format!(
-                        "{pad}let {buf}: Vec<u8> = rsa_buf_new();\n{pad}let {pos}: i64 = 0;\n"
+                        "{pad}let {buf}: Vec<u64> = rsa_buf_new();\n{pad}let {pos}: i64 = 0;\n"
                     ));
                 }
             }
@@ -15184,6 +15343,59 @@ fn lower_expr_stmt(
                 "{pad}{};\n",
                 lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
             ))
+        }
+        // Direct-stdout pieces (muse 50531): the hoist pass
+        // rewrites statement `println!(..)` / `print!(..)` with
+        // plain holes into internal `out_str!` / `out_int!` /
+        // `out_uint!` (plus `_ln` forms) of one value; they lower
+        // to the rsa_out_* helpers. The internal names are not in
+        // the parser's builtin list, so no source form reaches
+        // here directly.
+        Expr::BuiltinPrint { name, args }
+            if matches!(
+                name.as_str(),
+                "out_str"
+                    | "out_str_ln"
+                    | "out_int"
+                    | "out_int_ln"
+                    | "out_uint"
+                    | "out_uint_ln"
+            ) =>
+        {
+            if args.len() != 1 {
+                return Err(RsaError::lower(format!(
+                    "in fn '{fname}': internal `{name}!` takes exactly one argument"
+                )));
+            }
+            if matches!(name.as_str(), "out_int" | "out_int_ln" | "out_uint" | "out_uint_ln") {
+                let cast = if name.contains("uint") { "u64" } else { "i64" };
+                let helper = match name.as_str() {
+                    "out_int" => "rsa_out_i64",
+                    "out_int_ln" => "rsa_out_i64_ln",
+                    "out_uint_ln" => "rsa_out_u64_ln",
+                    _ => "rsa_out_u64",
+                };
+                let v = lower_expr(&args[0], in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
+                return Ok(format!("{pad}{helper}(({v}) as {cast});\n"));
+            }
+            let kind = match expr_str_kind(&args[0], local_strs, cur, cx) {
+                Some(k) => k,
+                None => {
+                    return Err(RsaError::lower(format!(
+                        "in fn '{fname}': internal `{name}!` value has no proven string type"
+                    )));
+                }
+            };
+            let view = str_view_expr(
+                &args[0], kind, "println!/print!", in_main, fname, ret_ty, cur, locals,
+                local_strs, cx,
+            )?;
+            let helper = if name == "out_str_ln" {
+                "rsa_out_write_ln"
+            } else {
+                "rsa_out_write"
+            };
+            Ok(format!("{pad}{helper}({view});\n"))
         }
         // Batch output (muse 49623): the hoist pass rewrites
         // statement `write!(out, ..)` / `writeln!(out, ..)` into
@@ -17939,6 +18151,11 @@ fn lower_builtin_print(
         "print" => Err(RsaError::lower(format!(
             "in fn '{fname}': `print!` is only supported as a statement in v1 (a `print!` in value position has no verified SLA form); use println!"
         ))),
+        "out_str" | "out_str_ln" | "out_int" | "out_int_ln" | "out_uint" | "out_uint_ln" => {
+            Err(RsaError::lower(format!(
+                "in fn '{fname}': `println!`/`print!` pieces are only supported as statements in v1 (muse 50531)"
+            )))
+        }
         "write" | "writeln" | "write_str" | "writeln_str" | "write_int" | "write_uint"
         | "writeln_int" | "writeln_uint" => {
             Err(RsaError::lower(format!(
@@ -18033,7 +18250,7 @@ mod tests {
     fn emits_minimal_main() {
         let sla = emit("fn main() { println!(\"hi\"); }");
         assert!(sla.contains("fn main() -> i32"), "{sla}");
-        assert!(sla.contains("println(\"{}\", format(\"hi\"));"), "{sla}");
+        assert!(sla.contains("rsa_out_write_ln(Str { ptr: STR_PTR(\"hi\")"), "{sla}");
         assert!(sla.contains("return 0;"), "{sla}");
         assert!(sla.contains("@import \"sa_std/io/print.sai\""), "{sla}");
     }
@@ -18046,8 +18263,8 @@ mod tests {
         let sla = emit(
             "use std::io::Write; fn main() -> i32 { let mut out = std::io::BufWriter::new(std::io::stdout()); writeln!(out, \"hi\"); out.flush(); return 0; }",
         );
-        assert!(sla.contains("fn rsa_buf_write(buf: &Vec<u8>, pos: &i64, s: Str)"), "{sla}");
-        assert!(sla.contains("let __bw_out_buf: Vec<u8> = rsa_buf_new();"), "{sla}");
+        assert!(sla.contains("fn rsa_buf_write(buf: &Vec<u64>, pos: &i64, s: Str)"), "{sla}");
+        assert!(sla.contains("let __bw_out_buf: Vec<u64> = rsa_buf_new();"), "{sla}");
         assert!(sla.contains("let __bw_out_pos: i64 = 0;"), "{sla}");
         assert!(sla.contains("rsa_buf_flush(&__bw_out_buf, &__bw_out_pos);"), "{sla}");
         assert!(sla.contains("@import \"sa_std/io/io.sai\""), "{sla}");
@@ -18104,7 +18321,7 @@ mod tests {
         );
         // Only writeln!(out) itself appends an empty ln piece.
         assert_eq!(sla.matches("STR_PTR(\"\")").count(), 1, "{sla}");
-        assert!(sla.contains("fn rsa_buf_write_ln(buf: &Vec<u8>, pos: &i64, s: Str)"), "{sla}");
+        assert!(sla.contains("fn rsa_buf_write_ln(buf: &Vec<u64>, pos: &i64, s: Str)"), "{sla}");
     }
 
     #[test]
@@ -18163,20 +18380,19 @@ mod tests {
     // build with format! first, then one println!("{}", built).
     #[test]
     fn cluster6_println_wraps_format() {
+        // muse 50531: plain holes now write piece-wise to stdout
+        // instead of wrapping a format! temp.
         let sla = emit("fn main() -> i32 { println!(\"outer={}\", 1); return 0; }");
-        assert!(
-            sla.contains("println(\"{}\", format(\"outer={}\", 1));"),
-            "{sla}"
-        );
+        assert!(sla.contains("STR_PTR(\"outer=\")"), "{sla}");
+        assert!(sla.contains("rsa_out_i64_ln((1) as i64);"), "{sla}");
+        assert!(!sla.contains("format(\"outer={}\""), "{sla}");
     }
 
     #[test]
     fn cluster6_escape_braces_become_args() {
         let sla = emit("fn main() -> i32 { println!(\"{{}} {}\", 1); return 0; }");
-        assert!(
-            sla.contains("println(\"{}\", format(\"{}{} {}\", \"{\", \"}\", 1));"),
-            "{sla}"
-        );
+        assert!(sla.contains("STR_PTR(\"{} \")"), "{sla}");
+        assert!(sla.contains("rsa_out_i64_ln((1) as i64);"), "{sla}");
     }
 
     #[test]
@@ -18184,12 +18400,10 @@ mod tests {
         let sla = emit(
             "fn main() -> i32 { let n = 4; println!(\"{n} {}\", 5); println!(\"{1} {0}\", \"a\", \"b\"); return 0; }",
         );
+        assert!(sla.contains("rsa_out_i64((n) as i64);"), "{sla}");
+        assert!(sla.contains("rsa_out_i64_ln((5) as i64);"), "{sla}");
         assert!(
-            sla.contains("println(\"{}\", format(\"{} {}\", n, 5));"),
-            "{sla}"
-        );
-        assert!(
-            sla.contains("println(\"{}\", format(\"{} {}\", \"b\", \"a\"));"),
+            sla.contains("rsa_out_write_ln(Str { ptr: STR_PTR(\"a\")"),
             "{sla}"
         );
     }
@@ -18201,7 +18415,7 @@ mod tests {
         );
         assert!(sla.contains("let s = format(\"a={}\", 1);"), "{sla}");
         assert!(
-            sla.contains("println(\"{}\", format(\"{}\", s));"),
+            sla.contains("rsa_out_write_ln(Str { ptr: STR_PTR(STRING_BUF_AS_STR(s))"),
             "{sla}"
         );
     }
@@ -18284,6 +18498,32 @@ mod tests {
         let sla = emit("fn main() -> i32 { println!(\"hi {}\", 1); return 0; }");
         assert!(!sla.contains("rsa_fmt_"), "{sla}");
         assert!(!sla.contains("rsa_debug_"), "{sla}");
+    }
+
+    #[test]
+    fn println_plain_pieces_50531() {
+        // The sagrep -c count line shape: string local, literal,
+        // integer local -- no format! temp; empty println! and
+        // print! pieces likewise.
+        let sla = emit(
+            "fn main() -> i32 { let name: String = format!(\"f.txt\"); let hits: i64 = 3; println!(\"{}:{}\", name, hits); println!(\"\"); print!(\"x{}\", hits); return 0; }",
+        );
+        assert!(sla.contains("rsa_out_write(name);"), "{sla}");
+        assert!(sla.contains("rsa_out_i64_ln((hits) as i64);"), "{sla}");
+        assert!(sla.contains("rsa_out_write_ln("), "{sla}");
+        assert!(sla.contains("rsa_out_i64((hits) as i64);"), "{sla}");
+        assert!(!sla.contains("format(\"{}:{}\""), "{sla}");
+        assert!(sla.contains("fn rsa_out_i64(v: i64)"), "{sla}");
+    }
+
+    #[test]
+    fn println_nonplain_falls_back_50531() {
+        // Bool and radix holes keep the cluster-6 format! route.
+        let sla = emit(
+            "fn main() -> i32 { let b: bool = true; println!(\"{}\", b); println!(\"{:x}\", 255); return 0; }",
+        );
+        assert!(sla.contains("format(\"{}\", b)"), "{sla}");
+        assert!(!sla.contains("rsa_out_i64(("), "{sla}");
     }
 
     #[test]
@@ -18569,7 +18809,7 @@ mod tests {
             sla.contains("return (((n * fact((((n - 1) << 32) >> 32))) << 32) >> 32);"),
             "{sla}"
         );
-        assert!(sla.contains("println(\"{}\", format(\"fact(10)={}\", f));"), "{sla}");
+        assert!(sla.contains("rsa_out_i64_ln((f) as i64);"), "{sla}");
     }
 
     #[test]
@@ -18692,7 +18932,7 @@ mod tests {
         assert!(sla.contains("fn add(a: i32, b: i32) -> i32"), "{sla}");
         assert!(sla.contains("@import \"sla_std/str.sla\""), "{sla}");
         assert!(sla.contains("format(\"40+2={}\", s)"), "{sla}");
-        assert!(sla.contains("println(\"{}\", format(\"{}\", msg));"), "{sla}");
+        assert!(sla.contains("rsa_out_write_ln(Str { ptr: STR_PTR(STRING_BUF_AS_STR(msg))"), "{sla}");
         assert!(sla.contains("return 3;"), "{sla}");
     }
 
@@ -21588,12 +21828,20 @@ mod tests {
 
     #[test]
     fn print_bang_lowers_to_str_print() {
-        // Desugar batch (muse 35798): statement-level `print!`
-        // lowers to str_print of a temp-bound format! result.
+        // muse 50531: plain statement-level `print!`/`println!`
+        // write piece-wise to stdout (the format! temp + str_print
+        // route remains for non-plain shapes).
         let f = parse_source("fn main() { print!(\"ab\"); println!(\"c\"); }").unwrap();
         let sla = emit_sla(&f).unwrap();
-        assert!(sla.contains("str_print("), "{sla}");
-        assert!(sla.contains("format(\"ab\")"), "{sla}");
+        assert!(
+            sla.contains("rsa_out_write(Str { ptr: STR_PTR(\"ab\")"),
+            "{sla}"
+        );
+        assert!(
+            sla.contains("rsa_out_write_ln(Str { ptr: STR_PTR(\"c\")"),
+            "{sla}"
+        );
+        assert!(!sla.contains("str_print("), "{sla}");
     }
 
     #[test]
@@ -21821,8 +22069,8 @@ mod tests {
         );
         assert!(sla.contains("str_eq(a, b)"), "{sla}");
         assert!(!sla.contains("(a == b)"), "{sla}");
-        // No Str value anywhere, so no str.sla import.
-        assert!(!sla.contains("@import \"sla_std/str.sla\""), "{sla}");
+        // (muse 50531: the println! pieces import str.sla for the
+        // Str view type, so no absence assert here any more.)
     }
 
     #[test]
@@ -22040,7 +22288,9 @@ mod tests {
             "fn double(n: i32) -> i32 { return n * 2; }\nfn main() -> i32 { let m = format!(\"hi\"); println!(\"{}\", m); let r = double(21); println!(\"r={}\", r); return 0; }",
         );
         assert!(sla.contains("double(21)"), "{sla}");
-        assert!(!sla.contains("STR_PTR"), "{sla}");
+        // No view coercion of the int local (muse 50531: STR_PTR
+        // itself now appears in the println! piece helpers).
+        assert!(!sla.contains("STRING_BUF_AS_STR(r)"), "{sla}");
     }
 
     #[test]

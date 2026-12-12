@@ -763,7 +763,7 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
             out.push_str("@import \"sa_std/string.sa\"\n");
         }
     }
-    if cx.uses_args {
+    if cx.uses_args || cx.uses_args_collect {
         out.push_str("@import \"sla_std/wrap/env.sla\"\n");
     }
     if cx.uses_fs_read {
@@ -792,7 +792,7 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     for imp in &pkg_imports {
         out.push_str(&format!("@import \"{imp}\"\n"));
     }
-    if cx.uses_print || cx.uses_args || cx.uses_format || cx.uses_option || cx.uses_result
+    if cx.uses_print || cx.uses_args || cx.uses_args_collect || cx.uses_format || cx.uses_option || cx.uses_result
         || cx.uses_vec || cx.uses_str || cx.uses_str_view || cx.uses_str_wrap
         || cx.uses_arith_div || cx.uses_arith_rem || cx.uses_fs_read || cx.uses_stdin_read
         || !cx.index_elem_tys.is_empty()
@@ -2151,7 +2151,7 @@ pub(crate) struct Cx {
     uses_args: bool,
     /// Set when `std::env::args().collect()` is used (muse 49029):
     /// the `rsa_args_collect` helper must be emitted (see
-    /// `ARGS_COLLECT_HELPER`); also sets `uses_args` (env import).
+    /// `ARGS_COLLECT_HELPER`).
     uses_args_collect: bool,
     /// Set when `std::fs::read_to_string(..)` is used (muse 49029):
     /// the `rsa_fs_read_to_string` helper + wrap/fs import.
@@ -3882,7 +3882,6 @@ impl Cx {
                     if let Expr::Call { func, args: cargs, .. } = recv.as_ref() {
                         if let Expr::Path(p) = func.as_ref() {
                             if p == "std::env::args" && cargs.is_empty() {
-                                self.uses_args = true;
                                 self.uses_args_collect = true;
                                 self.uses_str = true;
                                 self.uses_str_view = true;

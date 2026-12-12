@@ -15751,12 +15751,16 @@ fn lower_for(
                     "{pad}    let {idx_n} = rsa_str_index_of({src_n}, {sep_n}, {start_n});\n"
                 ));
             }
+            // muse 50125: inline part view -- the bounds are
+            // proven by construction (start <= idx <= len), so
+            // the str_slice helper call per part is pure setup
+            // (measured ~0.20s/100MB at 64B lines).
             s.push_str(&format!(
-                "{pad}    let {var}: Str = str_slice({src_n}, {start_n}, {src_n}.len);\n"
+                "{pad}    let {var}: Str = Str {{ ptr: {src_n}.ptr + {start_n}, len: {src_n}.len - {start_n} }};\n"
             ));
             s.push_str(&format!("{pad}    if {idx_n} >= 0 {{\n"));
             s.push_str(&format!(
-                "{pad}        {var} = str_slice({src_n}, {start_n}, {idx_n} as u64);\n"
+                "{pad}        {var} = Str {{ ptr: {src_n}.ptr + {start_n}, len: {idx_n} as u64 - {start_n} }};\n"
             ));
             s.push_str(&format!(
                 "{pad}        {start_n} = {idx_n} as u64 + {sep_n}.len;\n"
@@ -15796,6 +15800,12 @@ fn lower_for(
 /// reached 0.667s/100MB against 1.42-1.52 for the two-call
 /// form. Any other contains shape keeps the `rsa_str_contains`
 /// helper call -- same semantics, only the setup stays.
+/// muse 50125: with exactly one fused needle the hit scan
+/// merges into the memchr word pass (the -c decomposition:
+/// read-in is the largest term and lives in the sci runtime,
+/// then the second word pass and the per-part str_slice call,
+/// both removed here); the part view is built inline in both
+/// streaming arms.
 #[allow(clippy::too_many_arguments)]
 fn lower_for_split_terminator(
     var: &str,
@@ -15904,6 +15914,13 @@ fn lower_for_split_terminator(
         }
         needle_names.push((key.clone(), set));
     }
+    // muse 50125: with exactly one fused needle the hit scan
+    // merges into the memchr word pass (one pass over the part
+    // instead of two); multi-needle keeps the per-needle scans.
+    let merged = sep_byte.is_some() && needle_names.len() == 1;
+    let mok_n = alloc("mok", &mut names);
+    let mhlast_n = alloc("mhlast", &mut names);
+    let mj_n = alloc("mj", &mut names);
     // Bind by field copy, not by value (same UseAfterMove reason
     // as the split arm's src binding).
     let mut s = format!(
@@ -15941,8 +15958,150 @@ fn lower_for_split_terminator(
             "{pad}let {nbcast_n}: u64 = {nfirst_n} * {ones_n};\n"
         ));
     }
+    if merged {
+        // Candidate verification may read past the part end
+        // (bounded by mhlast = src.len - needle.len); that is
+        // exact only when the needle cannot match across the
+        // separator, i.e. the needle does not contain the
+        // separator byte. If it does, no part can contain it
+        // (parts hold no separator byte), so mok stays 0 and
+        // the hit stays 0 -- same result, no candidate work.
+        let byte = sep_byte.unwrap();
+        let set = &needle_names[0].1;
+        let (ndl_n, nview_n) = (&set[0], &set[1]);
+        s.push_str(&format!("{pad}let {mok_n}: u64 = 0;\n"));
+        s.push_str(&format!("{pad}if {ndl_n}.len > 0 {{\n"));
+        s.push_str(&format!("{pad}    {mok_n} = 1;\n"));
+        s.push_str(&format!("{pad}    let {mj_n}: u64 = 0;\n"));
+        s.push_str(&format!("{pad}    while {mj_n} < {ndl_n}.len {{\n"));
+        s.push_str(&format!(
+            "{pad}        if {nview_n}[{mj_n}] == {byte} {{ {mok_n} = 0; }};\n"
+        ));
+        s.push_str(&format!("{pad}        {mj_n} = {mj_n} + 1;\n"));
+        s.push_str(&format!("{pad}    }}\n"));
+        s.push_str(&format!("{pad}}};\n"));
+        s.push_str(&format!("{pad}let {mhlast_n}: u64 = 0;\n"));
+        s.push_str(&format!(
+            "{pad}if {ndl_n}.len <= {src_n}.len {{ {mhlast_n} = {src_n}.len - {ndl_n}.len; }} else {{ {mok_n} = 0; }};\n"
+        ));
+    }
     s.push_str(&format!("{pad}while {start_n} < {src_n}.len {{\n"));
-    if let Some(byte) = sep_byte {
+    if merged {
+        // muse 50125 merged single pass: each word is tested
+        // for the separator and (until the hit lands) for the
+        // needle first byte; candidates in the separator word
+        // are bounded by the separator position, candidates in
+        // earlier words start before the part end by
+        // construction. The tail byte loop tests both.
+        let byte = sep_byte.unwrap();
+        let set = &needle_names[0].1;
+        let (ndl_n, nview_n, nfirst_n, nbcast_n, hit_n) =
+            (&set[0], &set[1], &set[2], &set[3], &set[4]);
+        let (hv_n, hm_n, hii_n, hiend_n, hj_n, hok_n) =
+            (&set[7], &set[8], &set[9], &set[10], &set[11], &set[12]);
+        s.push_str(&format!("{pad}    let {idx_n}: i64 = -1 as i64;\n"));
+        s.push_str(&format!("{pad}    let {hit_n}: u64 = 0;\n"));
+        s.push_str(&format!(
+            "{pad}    if {ndl_n}.len == 0 {{ {hit_n} = 1; }};\n"
+        ));
+        s.push_str(&format!("{pad}    let {wi_n}: u64 = {start_n} / 8;\n"));
+        s.push_str(&format!(
+            "{pad}    while {wi_n} < {words_n} && {idx_n} < 0 {{\n"
+        ));
+        s.push_str(&format!("{pad}        let {v_n} = {w_n}[{wi_n}] ^ {bcast_n};\n"));
+        s.push_str(&format!(
+            "{pad}        let {m_n} = ({v_n} - {ones_n}) & (0 - {v_n} - 1) & {hi_n};\n"
+        ));
+        s.push_str(&format!("{pad}        if {m_n} != 0 {{\n"));
+        s.push_str(&format!("{pad}            let {i_n}: u64 = {wi_n} * 8;\n"));
+        s.push_str(&format!(
+            "{pad}            if {i_n} < {start_n} {{ {i_n} = {start_n}; }};\n"
+        ));
+        s.push_str(&format!("{pad}            let {end_n}: u64 = {wi_n} * 8 + 8;\n"));
+        s.push_str(&format!(
+            "{pad}            while {i_n} < {end_n} && {idx_n} < 0 {{\n"
+        ));
+        s.push_str(&format!(
+            "{pad}                if {view_n}[{i_n}] == {byte} {{ {idx_n} = {i_n} as i64; }};\n"
+        ));
+        s.push_str(&format!("{pad}                {i_n} = {i_n} + 1;\n"));
+        s.push_str(&format!("{pad}            }}\n"));
+        s.push_str(&format!("{pad}        }};\n"));
+        s.push_str(&format!(
+            "{pad}        if {mok_n} == 1 && {hit_n} == 0 {{\n"
+        ));
+        s.push_str(&format!(
+            "{pad}            let {hv_n} = {w_n}[{wi_n}] ^ {nbcast_n};\n"
+        ));
+        s.push_str(&format!(
+            "{pad}            let {hm_n} = ({hv_n} - {ones_n}) & (0 - {hv_n} - 1) & {hi_n};\n"
+        ));
+        s.push_str(&format!("{pad}            if {hm_n} != 0 {{\n"));
+        s.push_str(&format!("{pad}                let {hii_n}: u64 = {wi_n} * 8;\n"));
+        s.push_str(&format!(
+            "{pad}                if {hii_n} < {start_n} {{ {hii_n} = {start_n}; }};\n"
+        ));
+        s.push_str(&format!(
+            "{pad}                let {hiend_n}: u64 = {wi_n} * 8 + 8;\n"
+        ));
+        s.push_str(&format!(
+            "{pad}                if {idx_n} >= 0 && {hiend_n} > {idx_n} as u64 {{ {hiend_n} = {idx_n} as u64; }};\n"
+        ));
+        s.push_str(&format!(
+            "{pad}                while {hii_n} < {hiend_n} && {hit_n} == 0 {{\n"
+        ));
+        s.push_str(&format!(
+            "{pad}                    if {view_n}[{hii_n}] as u64 == {nfirst_n} && {hii_n} <= {mhlast_n} {{\n"
+        ));
+        s.push_str(&format!("{pad}                        let {hj_n}: u64 = 1;\n"));
+        s.push_str(&format!("{pad}                        let {hok_n}: bool = true;\n"));
+        s.push_str(&format!(
+            "{pad}                        while {hj_n} < {ndl_n}.len {{\n"
+        ));
+        s.push_str(&format!(
+            "{pad}                            if {view_n}[{hii_n} + {hj_n}] != {nview_n}[{hj_n}] {{ {hok_n} = false; {hj_n} = {ndl_n}.len; }} else {{ {hj_n} = {hj_n} + 1; }};\n"
+        ));
+        s.push_str(&format!("{pad}                        }}\n"));
+        s.push_str(&format!(
+            "{pad}                        if {hok_n} {{ {hit_n} = 1; }};\n"
+        ));
+        s.push_str(&format!("{pad}                    }};\n"));
+        s.push_str(&format!("{pad}                    {hii_n} = {hii_n} + 1;\n"));
+        s.push_str(&format!("{pad}                }}\n"));
+        s.push_str(&format!("{pad}            }};\n"));
+        s.push_str(&format!("{pad}        }};\n"));
+        s.push_str(&format!("{pad}        {wi_n} = {wi_n} + 1;\n"));
+        s.push_str(&format!("{pad}    }}\n"));
+        s.push_str(&format!("{pad}    if {idx_n} < 0 {{\n"));
+        s.push_str(&format!("{pad}        let {i_n}: u64 = {words_n} * 8;\n"));
+        s.push_str(&format!(
+            "{pad}        if {i_n} < {start_n} {{ {i_n} = {start_n}; }};\n"
+        ));
+        s.push_str(&format!(
+            "{pad}        while {i_n} < {src_n}.len && {idx_n} < 0 {{\n"
+        ));
+        s.push_str(&format!("{pad}            if {view_n}[{i_n}] == {byte} {{\n"));
+        s.push_str(&format!("{pad}                {idx_n} = {i_n} as i64;\n"));
+        s.push_str(&format!(
+            "{pad}            }} else if {mok_n} == 1 && {hit_n} == 0 && {view_n}[{i_n}] as u64 == {nfirst_n} && {i_n} <= {mhlast_n} {{\n"
+        ));
+        s.push_str(&format!("{pad}                let {hj_n}: u64 = 1;\n"));
+        s.push_str(&format!("{pad}                let {hok_n}: bool = true;\n"));
+        s.push_str(&format!(
+            "{pad}                while {hj_n} < {ndl_n}.len {{\n"
+        ));
+        s.push_str(&format!(
+            "{pad}                    if {view_n}[{i_n} + {hj_n}] != {nview_n}[{hj_n}] {{ {hok_n} = false; {hj_n} = {ndl_n}.len; }} else {{ {hj_n} = {hj_n} + 1; }};\n"
+        ));
+        s.push_str(&format!("{pad}                }}\n"));
+        s.push_str(&format!(
+            "{pad}                if {hok_n} {{ {hit_n} = 1; }};\n"
+        ));
+        s.push_str(&format!("{pad}            }};\n"));
+        s.push_str(&format!("{pad}            {i_n} = {i_n} + 1;\n"));
+        s.push_str(&format!("{pad}        }}\n"));
+        s.push_str(&format!("{pad}    }};\n"));
+    } else if let Some(byte) = sep_byte {
         // Inline memchr from {start_n}: same contract as
         // rsa_memchr({src_n}, byte, {start_n}), the 49885
         // hoisted scan verbatim.
@@ -16003,12 +16162,17 @@ fn lower_for_split_terminator(
     s.push_str(&format!("{pad}    }} else {{\n"));
     s.push_str(&format!("{pad}        {start_n} = {src_n}.len;\n"));
     s.push_str(&format!("{pad}    }};\n"));
+    // muse 50125: inline part view (bounds proven by
+    // construction), no per-part str_slice call.
     s.push_str(&format!(
-        "{pad}    let {var}: Str = str_slice({src_n}, {pstart_n}, {pend_n});\n"
+        "{pad}    let {var}: Str = Str {{ ptr: {src_n}.ptr + {pstart_n}, len: {pend_n} - {pstart_n} }};\n"
     ));
     // Fused hit scans: the lean contains algorithm over the
     // part range with the hoisted needle state -- no per-line
     // call, view construction, division, or broadcast multiply.
+    // Skipped when merged (muse 50125): the hit was computed
+    // inside the memchr pass above.
+    if !merged {
     for (_, set) in &needle_names {
         let (ndl_n, nview_n, nfirst_n, nbcast_n, hit_n) =
             (&set[0], &set[1], &set[2], &set[3], &set[4]);
@@ -16104,6 +16268,7 @@ fn lower_for_split_terminator(
         s.push_str(&format!("{pad}            }}\n"));
         s.push_str(&format!("{pad}        }};\n"));
         s.push_str(&format!("{pad}    }};\n"));
+    }
     }
     if !needle_names.is_empty() {
         cx.fused_split.borrow_mut().push(FusedSplitCtx {
@@ -20545,7 +20710,8 @@ mod tests {
         assert!(sla.contains("let __s09_part_bcast: u64 = 44 * __s09_part_ones;"), "{sla}");
         assert!(sla.contains("let __s09_part_idx: i64 = -1 as i64;"), "{sla}");
         assert!(!sla.contains("rsa_str_index_of(__s09_part_src, __s09_part_sep"), "{sla}");
-        assert!(sla.contains("let part: Str = str_slice(__s09_part_src, __s09_part_start, __s09_part_src.len);"), "{sla}");
+        // muse 50125: part view built inline, no str_slice call.
+        assert!(sla.contains("let part: Str = Str { ptr: __s09_part_src.ptr + __s09_part_start, len: __s09_part_src.len - __s09_part_start };"), "{sla}");
         assert!(!sla.contains("__s09_part_parts"), "{sla}");
         assert!(sla.contains("@import \"sla_std/str.sla\""), "{sla}");
         assert!(sla.contains("@import \"sa_std/string.sa\""), "{sla}");
@@ -20601,6 +20767,25 @@ mod tests {
         assert!(sla.contains("let __s09_line_hit: u64 = 0;"), "{sla}");
         assert!(sla.contains("if (__s09_line_hit == 1) {"), "{sla}");
         assert!(!sla.contains("rsa_str_contains(line"), "{sla}");
+        // muse 50125: single needle merges into the memchr
+        // pass -- mok gate hoisted, part view inline, and no
+        // second word pass (hlast bound gone).
+        assert!(sla.contains("let __s09_line_mok: u64 = 0;"), "{sla}");
+        assert!(sla.contains("let line: Str = Str { ptr: __s09_line_src.ptr + __s09_line_pstart, len: __s09_line_pend - __s09_line_pstart };"), "{sla}");
+        assert!(!sla.contains("__s09_line_hlast"), "{sla}");
+        assert!(!sla.contains("str_slice(__s09_line_src"), "{sla}");
+    }
+
+    #[test]
+    fn emits_split_terminator_two_needles_no_merge_50125() {
+        // Two distinct fused needles keep the per-needle hit
+        // scans (the merged pass is single-needle only).
+        let sla = emit(
+            "fn main() -> i32 { let s = format!(\"a,b,c\"); let mut hits: i64 = 0; for part in s.split_terminator(\",\") { if part.contains(\"b\") { hits = hits + 1; } if part.contains(\"c\") { hits = hits + 1; } } println!(\"{}\", hits); return 0; }",
+        );
+        assert!(!sla.contains("__s09_part_mok"), "{sla}");
+        assert!(sla.contains("__s09_part_hlast"), "{sla}");
+        assert!(sla.contains("let part: Str = Str { ptr: __s09_part_src.ptr + __s09_part_pstart, len: __s09_part_pend - __s09_part_pstart };"), "{sla}");
     }
 
     #[test]

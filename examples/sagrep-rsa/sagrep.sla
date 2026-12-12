@@ -263,6 +263,21 @@ fn rsa_str_split_collect(s: Str, sep: Str) -> Vec<Str> {
     return parts;
 }
 
+fn rsa_str_split_collect_multi(s: Str, sep: Str) -> Vec<Str> {
+    let parts: Vec<Str> = Vec::new();
+    let start: u64 = 0;
+    while true {
+        let idx = sla_string_index_of(s.ptr as ptr, s.len, sep.ptr as ptr, sep.len, start);
+        if idx < 0 {
+            parts.push(str_slice(s, start, s.len));
+            return parts;
+        };
+        parts.push(str_slice(s, start, idx as u64));
+        start = idx as u64 + sep.len;
+    }
+    return parts;
+}
+
 fn rsa_str_split_collect_empty(s: Str) -> Vec<Str> {
     let parts: Vec<Str> = Vec::new();
     let empty = Str { ptr: STR_PTR("") as u64, len: STR_LEN("") };
@@ -286,6 +301,84 @@ fn dup_into(s: Str, out: &Vec<Str>) -> i32 {
     out.push(id_str(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_0)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_0)) }));
     out.push(s);
     return 0;
+}
+
+fn is_hidden_name(name: Str) -> bool {
+    let first: bool = true;
+    let hidden: bool = false;
+    let parts: i64 = 0;
+    let __s09_part_parts: Vec<Str> = rsa_str_split_collect(name, Str { ptr: STR_PTR(".") as u64, len: STR_LEN(".") });
+    for __m3_part_idx in 0..len(__s09_part_parts) {
+        let part = __s09_part_parts[__m3_part_idx];
+        parts = (parts + 1);
+        if first {
+            first = false;
+            if (str_len(part) == 0) {
+                hidden = true;
+            };
+        };
+    }
+    return (if hidden { (parts > 1) } else { false });
+}
+
+fn collapse_last_slash_run(path: Str) -> Str {
+    let total: i64 = 0;
+    let empty_run: i64 = 0;
+    let run_before_last: i64 = 0;
+    let __s09_part_parts: Vec<Str> = rsa_str_split_collect(path, Str { ptr: STR_PTR("/") as u64, len: STR_LEN("/") });
+    for __m3_part_idx in 0..len(__s09_part_parts) {
+        let part = __s09_part_parts[__m3_part_idx];
+        total = (total + 1);
+        if (str_len(part) == 0) {
+            empty_run = (((empty_run + 1) << 32) >> 32);
+        } else {
+            run_before_last = empty_run;
+            empty_run = 0;
+        };
+    }
+    let out = format("{}", "");
+    let idx: i64 = 0;
+    let __s09_seg_parts: Vec<Str> = rsa_str_split_collect(path, Str { ptr: STR_PTR("/") as u64, len: STR_LEN("/") });
+    for __m3_seg_idx in 0..len(__s09_seg_parts) {
+        let seg = __s09_seg_parts[__m3_seg_idx];
+        let skip: bool = (if (if (str_len(seg) == 0) { (idx >= ((total - 1) - run_before_last)) } else { false }) { (idx < (total - 1)) } else { false });
+        if (idx == 0) {
+            out = format("{}{}", out, seg);
+        } else if skip {
+            out = format("{}", out);
+        } else {
+            out = format("{}/{}", out, seg);
+        };
+        idx = (idx + 1);
+    }
+    return str_from_bytes(STR_PTR(STRING_BUF_AS_STR(out)) as u64, STR_LEN(STRING_BUF_AS_STR(out)));
+}
+
+fn maybe_strip_dot(path: Str, strip: bool) -> Str {
+    let collapsed = collapse_last_slash_run(path);
+    if strip {
+        let out = format("{}", "");
+        let idx: i64 = 0;
+        let stripped: bool = false;
+        let __s09_part_parts: Vec<Str> = rsa_str_split_collect_multi(collapsed, Str { ptr: STR_PTR("./") as u64, len: STR_LEN("./") });
+        for __m3_part_idx in 0..len(__s09_part_parts) {
+            let part = __s09_part_parts[__m3_part_idx];
+            if (idx == 0) {
+                if (str_len(part) == 0) {
+                    stripped = true;
+                } else {
+                    out = format("{}{}", out, part);
+                };
+            } else if (if (idx == 1) { stripped } else { false }) {
+                out = format("{}{}", out, part);
+            } else {
+                out = format("{}./{}", out, part);
+            };
+            idx = (idx + 1);
+        }
+        return str_from_bytes(STR_PTR(STRING_BUF_AS_STR(out)) as u64, STR_LEN(STRING_BUF_AS_STR(out)));
+    };
+    return str_from_bytes(collapsed.ptr, collapsed.len);
 }
 
 fn usage() -> i32 {
@@ -562,7 +655,7 @@ return (0 as i64);
     return 0;
 }
 
-fn scan_operand(path: Str, pattern: Str, show_numbers: bool, count_only: bool, list_only: bool, ignore_case: bool, err: &i64) -> i64 {
+fn scan_operand(path: Str, pattern: Str, show_numbers: bool, count_only: bool, list_only: bool, ignore_case: bool, strip_dot: bool, err: &i64) -> i64 {
     let name_box: Vec<Str> = Vec::new();
     dup_into(path, &name_box);
     let probe: Str = match name_box.pop() {
@@ -580,11 +673,11 @@ id_str(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_1)) as u64, len: STR_LEN(
 for __m3_e_idx in 0..len(entries) {
     let e = entries[__m3_e_idx];
     if (e.kind == 2) {
-        let p = format("{}", e.path);
-        hits = (hits + scan_dir(Str { ptr: STR_PTR(STRING_BUF_AS_STR(p)) as u64, len: STR_LEN(STRING_BUF_AS_STR(p)) }, pattern, show_numbers, count_only, list_only, ignore_case, err));
+        let raw_dir = format("{}", e.path);
+        hits = (hits + scan_dir(maybe_strip_dot(Str { ptr: STR_PTR(STRING_BUF_AS_STR(raw_dir)) as u64, len: STR_LEN(STRING_BUF_AS_STR(raw_dir)) }, strip_dot), pattern, show_numbers, count_only, list_only, ignore_case, err));
     } else if (e.kind == 1) {
-        let p = format("{}", e.path);
-        let h: i64 = scan_file(Str { ptr: STR_PTR(STRING_BUF_AS_STR(p)) as u64, len: STR_LEN(STRING_BUF_AS_STR(p)) }, pattern, true, show_numbers, count_only, list_only, ignore_case);
+        let raw_file = format("{}", e.path);
+        let h: i64 = scan_file(maybe_strip_dot(Str { ptr: STR_PTR(STRING_BUF_AS_STR(raw_file)) as u64, len: STR_LEN(STRING_BUF_AS_STR(raw_file)) }, strip_dot), pattern, true, show_numbers, count_only, list_only, ignore_case);
         if (h < 0) {
             bump_err(err);
         } else {
@@ -617,7 +710,9 @@ id_str(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_1)) as u64, len: STR_LEN(
     Ok(entries) => { let n: i64 = 0;
 for __m3_e_idx in 0..len(entries) {
     let e = entries[__m3_e_idx];
-    if (e.kind == 2) {
+    let entry_name = format("{}", e.name);
+    if is_hidden_name(Str { ptr: STR_PTR(STRING_BUF_AS_STR(entry_name)) as u64, len: STR_LEN(STRING_BUF_AS_STR(entry_name)) }) {
+    } else if (e.kind == 2) {
         let p = format("{}", e.path);
         n = (n + list_dir(Str { ptr: STR_PTR(STRING_BUF_AS_STR(p)) as u64, len: STR_LEN(STRING_BUF_AS_STR(p)) }, err));
     } else if (e.kind == 1) {
@@ -635,9 +730,9 @@ return (0 as i64);
     return 0;
 }
 
-fn scan_operand_one(frev: &Vec<Str>, pattern: Str, show_numbers: bool, count_only: bool, list_only: bool, ignore_case: bool, err: &i64) -> i64 {
+fn scan_operand_one(frev: &Vec<Str>, pattern: Str, show_numbers: bool, count_only: bool, list_only: bool, ignore_case: bool, strip_dot: bool, err: &i64) -> i64 {
     match frev.pop() {
-    Some(opath) => { return scan_operand(opath, pattern, show_numbers, count_only, list_only, ignore_case, err);
+    Some(opath) => { return scan_operand(opath, pattern, show_numbers, count_only, list_only, ignore_case, strip_dot, err);
 },
     None => { return (-(1 as i64));
 },
@@ -737,9 +832,11 @@ id_str(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_1)) as u64, len: STR_LEN(
     if ignore_case {
         pattern_raw = format("{}", rsa_str_ascii_lower(Str { ptr: STR_PTR(STRING_BUF_AS_STR(pattern_raw)) as u64, len: STR_LEN(STRING_BUF_AS_STR(pattern_raw)) }));
     };
+    let default_operand: bool = false;
     if (if (files.len() == 0) { ((state & 16) != 0) } else { false }) {
         let __s05_view_2 = format("{}", ".");
         files.push(id_str(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_2)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_2)) }));
+        default_operand = true;
     };
     let total_hits: i64 = 0;
     let had_error: bool = false;
@@ -758,7 +855,7 @@ id_str(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_1)) as u64, len: STR_LEN(
             move_one(&files, &frev_rec);
         }
         while (frev_rec.len() > 0) {
-            let h_rec: i64 = scan_operand_one(&frev_rec, Str { ptr: STR_PTR(STRING_BUF_AS_STR(pattern_raw)) as u64, len: STR_LEN(STRING_BUF_AS_STR(pattern_raw)) }, show_numbers, count_only, list_only, ignore_case, &err_rec);
+            let h_rec: i64 = scan_operand_one(&frev_rec, Str { ptr: STR_PTR(STRING_BUF_AS_STR(pattern_raw)) as u64, len: STR_LEN(STRING_BUF_AS_STR(pattern_raw)) }, show_numbers, count_only, list_only, ignore_case, default_operand, &err_rec);
             if (h_rec < 0) {
                 had_error = true;
             } else {

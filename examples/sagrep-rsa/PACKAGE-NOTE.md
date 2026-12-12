@@ -105,3 +105,11 @@ refreshed: 2026-12-12 12:21:35 CST on 25027, source dir /media/vdb/ruili/sagrep-
 - RESULT-49416.md added: 119 lines, md5 67b3143219eda24f2374a3270ac45cc0 (split view accepted; read_dir host-authority gate sci read-dir-gate-49416 ac1fac191b6723c95d03ab070febf921e97edffa; -i folding via rust2asm-ascii-lower-49416 e960ef3f80aa2f7fbc6f15c52101e1d8a82ec5c6)
 - current readings per RESULT-49416.md: GNU grep -F MATCH 15/15 + recursive 9/9 + -i 13/15 (2 registered DIFF: binary diagnostic channel, non-ASCII fold); read_dir gate probe 30 PASS, fs-mutation regression 142 PASS
 - excluded as before: corpora, binaries, *.o, caches
+
+## refresh4 (muse 49482)
+refreshed: 2026-12-12 13:05:26 CST on 25027, source dir /media/vdb/ruili/sagrep-rsa
+- sagrep.rsa replaced with prefix/hidden-fix version: 863 lines, md5 8dd3c8dc3d944120662a467126fe8085 (-r default operand drops ./ prefix per GNU, explicit . keeps it; trailing-slash entry paths normalized; --files skips hidden files/dirs per rg, -r keeps hidden)
+- sagrep.sla replaced with emitted SLA: 891 lines, md5 37c80847f1f5025244da213196c3fc37
+- RESULT-49482.md added: 129 lines, md5 3d995c68a497e75cd6005bb70fe804ce (prefix/hidden fix record + formal eight-grid re-run)
+- current readings per RESULT-49482.md: GNU grep -F MATCH 15/15 + recursive 9/9 + -i 13/15 (2 registered DIFF) + prefix 14/14; rg --files 9/9 (sorted sets); eight-grid 7/8 within 30s single-run timeout (-i 100MB timeout), ratios vs rg 15.62x-347.83x, not faster than rg
+- excluded as before: corpora, binaries, *.o, caches

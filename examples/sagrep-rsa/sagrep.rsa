@@ -7,8 +7,13 @@
 // Result<Vec<DirEntry>, i32> (eager; entry .path()/.file_name()/
 // .is_dir()/.is_file()), backing -r and --files below. Symlink
 // entries are skipped in recursion (GNU grep -r follows only
-// command-line symlinks); hidden files are included (GNU -r
-// does; rg --files would skip them -- recorded difference).
+// command-line symlinks); hidden files are included under -r
+// (GNU -r does) and skipped under --files (rg --files does,
+// muse 49482), including files under hidden directories; an
+// explicitly named hidden root is still listed. -r with no
+// operand recurses the current directory and prints paths
+// without the ./ prefix, like GNU grep; an explicit "." operand
+// keeps the ./ prefix, also like GNU (muse 49482).
 // Errors are i32 SA_STD_ERR codes (10 = PERMISSION_DENIED when no
 // host policy context allows the read; read_dir listing itself is
 // host-authority gated since muse 49416, like read_to_string).
@@ -32,6 +37,91 @@ fn id_str(s: String) -> String {
 fn dup_into(s: String, out: &mut Vec<String>) {
     out.push(id_str(format!("{}", s)));
     out.push(s);
+}
+
+// True iff name starts with '.' (first split part empty, the
+// classify_arg idiom; starts_with/strip_prefix are not subset
+// surface yet). "." itself counts hidden; read_dir entries are
+// never "." or ".." here, and the --files root is not checked.
+fn is_hidden_name(name: &str) -> bool {
+    let mut first: bool = true;
+    let mut hidden: bool = false;
+    let mut parts: i64 = 0;
+    for part in name.split(".") {
+        parts = parts + 1;
+        if first {
+            first = false;
+            if part.len() == 0 {
+                hidden = true;
+            }
+        }
+    }
+    return hidden && parts > 1;
+}
+
+// Collapse the slash run before the last component to one
+// slash (muse 49482): a -r operand with trailing slashes
+// (htree//, .//) yields entry paths htree//a.txt / .//a.txt
+// from the read_dir join, but GNU grep prints htree/a.txt /
+// ./a.txt. An inner double slash (htree//sub/b.txt) is kept,
+// as GNU keeps it. --files does not collapse: rg --files
+// htree// keeps htree//a.txt, and list_dir prints e.path()
+// unchanged.
+fn collapse_last_slash_run(path: &str) -> String {
+    let mut total: i64 = 0;
+    let mut empty_run: i64 = 0;
+    let mut run_before_last: i64 = 0;
+    for part in path.split("/") {
+        total = total + 1;
+        if part.len() == 0 {
+            empty_run = empty_run + 1;
+        } else {
+            run_before_last = empty_run;
+            empty_run = 0;
+        }
+    }
+    let mut out = format!("{}", "");
+    let mut idx: i64 = 0;
+    for seg in path.split("/") {
+        let skip: bool = seg.len() == 0 && idx >= total - 1 - run_before_last && idx < total - 1;
+        if idx == 0 {
+            out = format!("{}{}", out, seg);
+        } else if skip {
+            // drop surplus slash of the final run
+            out = format!("{}", out);
+        } else {
+            out = format!("{}/{}", out, seg);
+        }
+        idx = idx + 1;
+    }
+    return out;
+}
+
+fn maybe_strip_dot(path: &str, strip: bool) -> String {
+    let collapsed = collapse_last_slash_run(path);
+    if strip {
+        // strip_dot_slash inlined on the collapsed value: the
+        // subset cannot borrow a computed String yet.
+        let mut out = format!("{}", "");
+        let mut idx: i64 = 0;
+        let mut stripped: bool = false;
+        for part in collapsed.split("./") {
+            if idx == 0 {
+                if part.len() == 0 {
+                    stripped = true;
+                } else {
+                    out = format!("{}{}", out, part);
+                }
+            } else if idx == 1 && stripped {
+                out = format!("{}{}", out, part);
+            } else {
+                out = format!("{}./{}", out, part);
+            }
+            idx = idx + 1;
+        }
+        return out;
+    }
+    return collapsed;
 }
 
 fn usage() -> i32 {
@@ -428,6 +518,7 @@ fn scan_operand(
     count_only: bool,
     list_only: bool,
     ignore_case: bool,
+    strip_dot: bool,
     err: &mut i64,
 ) -> i64 {
     let mut name_box: Vec<String> = Vec::new();
@@ -445,10 +536,10 @@ fn scan_operand(
             let mut hits: i64 = 0;
             for e in entries {
                 if e.is_dir() {
-                    let p = e.path();
+                    let raw_dir = e.path();
                     hits = hits
                         + scan_dir(
-                            p,
+                            maybe_strip_dot(&raw_dir, strip_dot),
                             pattern,
                             show_numbers,
                             count_only,
@@ -457,9 +548,9 @@ fn scan_operand(
                             err,
                         );
                 } else if e.is_file() {
-                    let p = e.path();
+                    let raw_file = e.path();
                     let h: i64 = scan_file(
-                        p,
+                        maybe_strip_dot(&raw_file, strip_dot),
                         pattern,
                         true,
                         show_numbers,
@@ -492,6 +583,11 @@ fn scan_operand(
 
 // --files listing (muse 49323): print every regular file under
 // dir, depth-first in readdir order; returns the count printed.
+// Hidden entries (name starts with '.') are skipped, files and
+// directories alike, matching rg --files (muse 49482); the root
+// operand itself is never hidden-checked, so an explicitly
+// named hidden directory still lists its non-hidden contents,
+// as rg does.
 fn list_dir(dir: String, err: &mut i64) -> i64 {
     let mut name_box: Vec<String> = Vec::new();
     dup_into(dir, &mut name_box);
@@ -507,7 +603,11 @@ fn list_dir(dir: String, err: &mut i64) -> i64 {
         Ok(entries) => {
             let mut n: i64 = 0;
             for e in entries {
-                if e.is_dir() {
+                let entry_name = e.file_name();
+                if is_hidden_name(&entry_name) {
+                    // rg --files skips hidden files and does not
+                    // descend into hidden directories.
+                } else if e.is_dir() {
                     let p = e.path();
                     n = n + list_dir(p, err);
                 } else if e.is_file() {
@@ -532,6 +632,7 @@ fn scan_operand_one(
     count_only: bool,
     list_only: bool,
     ignore_case: bool,
+    strip_dot: bool,
     err: &mut i64,
 ) -> i64 {
     match frev.pop() {
@@ -543,6 +644,7 @@ fn scan_operand_one(
                 count_only,
                 list_only,
                 ignore_case,
+                strip_dot,
                 err,
             );
         },
@@ -676,8 +778,13 @@ fn main() -> i32 {
         // (borrowing a folded Str value is still post-M4).
         pattern_raw = format!("{}", pattern_raw.to_ascii_lowercase());
     }
+    // -r with no operand defaults to "." but, like GNU grep,
+    // prints paths without the ./ prefix (muse 49482); an
+    // explicit "." operand keeps the prefix.
+    let mut default_operand: bool = false;
     if files.len() == 0 && (state & 16) != 0 {
         files.push(id_str(format!("{}", ".")));
+        default_operand = true;
     }
     let mut total_hits: i64 = 0;
     let mut had_error: bool = false;
@@ -711,6 +818,7 @@ fn main() -> i32 {
                 count_only,
                 list_only,
                 ignore_case,
+                default_operand,
                 &mut err_rec,
             );
             if h_rec < 0 {

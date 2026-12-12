@@ -370,26 +370,37 @@ const TRIM_HELPER: &str = r#"fn rsa_str_trim_guarded(sv: Str) -> Str {
 /// `"a,"` -> `["a", ""]`, `",a"` -> `["", "a"]`); an empty separator
 /// never reaches this helper — it takes `SPLIT_HELPER_EMPTY` below
 /// (D-IMPL-4-G2, muse 43115). A multi-rune
+/// Perf (muse 49323): this helper used to walk rune by rune with
+/// `str_from_rune` + `str_concat(cur, c)` per character; measured
+/// on 25027 that shape costs ~330us per character (10k chars
+/// 3.3s, 100k >35s timeout -- runtime owned-buffer allocation per
+/// concat), making sagrep quadratic in practice. It now uses the
+/// same `sla_string_index_of` + `str_slice` shape as the multi-rune
+/// arm (100k file split in 0.05s probed). Parts are now VIEWS
+/// (`str_slice`, no per-part owned copy): measured per-part owned
+/// copy costs ~160-330us in the runtime buffer allocator (1MB /
+/// 17544 parts: 2.8-3.3s owned vs 0.09s view), which alone keeps
+/// 100MB inputs over the verify timeout. This supersedes the
+/// D-IMPL-4-G1-R1 owned-copy guarantee for the single/multi arms
+/// and matches native Rust (`split` yields `&str` views borrowing
+/// the receiver); the lifetime side is NOT enforced by the
+/// frontend yet (recorded gap: parts used after a receiver rebind
+/// still read the old buffer, which the runtime never frees or
+/// mutates, so the observable result is unchanged today). A multi-rune
 /// separator does NOT use this helper — it takes `SPLIT_HELPER_MULTI`
 /// below (D-IMPL-4-G1, muse 43115).
 const SPLIT_HELPER: &str = r#"fn rsa_str_split_collect(s: Str, sep: Str) -> Vec<Str> {
     let parts: Vec<Str> = Vec::new();
-    let __split_view_0 = format("");
-    let cur: Str = Str { ptr: STR_PTR(__split_view_0) as u64, len: STR_LEN(__split_view_0) };
-    let __split_idx: u64 = 0;
-    while __split_idx < str_len(s) {
-        let __split_st = str_rune_step(s, __split_idx);
-        let c = str_from_rune(__split_st.r);
-        if (str_equal(c, sep)) {
-            parts.push(cur);
-            let __split_view_1 = format("");
-            cur = Str { ptr: STR_PTR(__split_view_1) as u64, len: STR_LEN(__split_view_1) };
-        } else {
-            cur = str_concat(cur, c);
+    let start: u64 = 0;
+    while true {
+        let idx = sla_string_index_of(s.ptr as ptr, s.len, sep.ptr as ptr, sep.len, start);
+        if idx < 0 {
+            parts.push(str_slice(s, start, s.len));
+            return parts;
         };
-        __split_idx = __split_idx + __split_st.w;
+        parts.push(str_slice(s, start, idx as u64));
+        start = idx as u64 + sep.len;
     }
-    parts.push(cur);
     return parts;
 }
 "#;
@@ -415,16 +426,14 @@ const SPLIT_HELPER: &str = r#"fn rsa_str_split_collect(s: Str, sep: Str) -> Vec<
 /// (`uses_str_wrap`) plus the str import (`str_slice` / `str_concat`).
 const SPLIT_HELPER_MULTI: &str = r#"fn rsa_str_split_collect_multi(s: Str, sep: Str) -> Vec<Str> {
     let parts: Vec<Str> = Vec::new();
-    let __split_empty = format("");
-    let __split_empty_str: Str = Str { ptr: STR_PTR(__split_empty) as u64, len: STR_LEN(__split_empty) };
     let start: u64 = 0;
     while true {
         let idx = sla_string_index_of(s.ptr as ptr, s.len, sep.ptr as ptr, sep.len, start);
         if idx < 0 {
-            parts.push(str_concat(__split_empty_str, str_slice(s, start, s.len)));
+            parts.push(str_slice(s, start, s.len));
             return parts;
         };
-        parts.push(str_concat(__split_empty_str, str_slice(s, start, idx as u64)));
+        parts.push(str_slice(s, start, idx as u64));
         start = idx as u64 + sep.len;
     }
     return parts;
@@ -4063,6 +4072,9 @@ impl Cx {
                         self.uses_str_wrap = true;
                     } else {
                         self.uses_split = true;
+                        // muse 49323: single-rune arm is index_of
+                        // shaped now, needs wrap/string.sla too.
+                        self.uses_str_wrap = true;
                     }
                 }
                 // D-IMPL-3 (muse 42420): `.trim()` lowers to the
@@ -18347,19 +18359,17 @@ mod tests {
     }
 
     #[test]
-    fn emits_split_multichar_parts_as_owned_copies() {
-        // D-IMPL-4-G1-R1 (muse 43196): the multi-rune helper must push
-        // owned copies, same shape as the single-rune arm — a bare
-        // `str_slice` view dangles after a receiver rebind (g1k, G1
-        // R1). Each part is `str_concat` of an empty view with the
-        // slice, and `str_concat` returns a fresh owned buffer.
+    fn emits_split_multichar_parts_as_views() {
+        // muse 49323 perf: parts are str_slice views (native Rust
+        // split yields &str), superseding the D-IMPL-4-G1-R1 owned
+        // copies -- per-part owned copy measured ~160-330us in the
+        // runtime allocator. Lifetime enforcement is a recorded gap.
         let sla = emit(
             "fn main() -> i32 { let s = format!(\"a::b\"); let parts: Vec<&str> = s.split(\"::\").collect(); println!(\"{}\", parts[1]); return 0; }",
         );
-        assert!(sla.contains("parts.push(str_concat(__split_empty_str, str_slice(s, start, s.len)))"), "{sla}");
-        assert!(sla.contains("parts.push(str_concat(__split_empty_str, str_slice(s, start, idx as u64)))"), "{sla}");
-        assert!(sla.contains("let __split_empty_str: Str = Str { ptr: STR_PTR(__split_empty) as u64, len: STR_LEN(__split_empty) };"), "{sla}");
-        assert!(!sla.contains("parts.push(str_slice(s,"), "{sla}");
+        assert!(sla.contains("parts.push(str_slice(s, start, s.len))"), "{sla}");
+        assert!(sla.contains("parts.push(str_slice(s, start, idx as u64))"), "{sla}");
+        assert!(!sla.contains("str_concat(__split_empty_str"), "{sla}");
     }
 
     #[test]
@@ -18372,7 +18382,9 @@ mod tests {
         );
         assert!(sla.contains("rsa_str_split_collect(Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) }, str_from_rune(10))"), "{sla}");
         assert!(!sla.contains("fn rsa_str_split_collect_multi("), "{sla}");
-        assert!(!sla.contains("@import \"sla_std/wrap/string.sla\""), "{sla}");
+        // muse 49323: single-rune arm is index_of shaped, so the
+        // wrap/string import is present now.
+        assert!(sla.contains("@import \"sla_std/wrap/string.sla\""), "{sla}");
     }
 
     #[test]

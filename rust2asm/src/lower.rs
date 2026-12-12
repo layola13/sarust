@@ -15750,7 +15750,7 @@ fn lower_for_split_terminator(
         Vec::new()
     };
     let mut names: Vec<String> = Vec::new();
-    let mut alloc = |suffix: &str, names: &mut Vec<String>| -> String {
+    let alloc = |suffix: &str, names: &mut Vec<String>| -> String {
         let mut name = format!("__s09_{var}_{suffix}{seq_suffix}");
         let mut n = 2;
         while locals.contains(&name) || names.contains(&name) {

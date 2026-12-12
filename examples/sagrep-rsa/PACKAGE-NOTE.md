@@ -167,3 +167,12 @@ refreshed: 2026-12-12 18:17:27 CST on 25027, source dir /media/vdb/ruili/sagrep-
 - driver branch on sarust remote: rust2asm-fused-split-contains-49926 d23dea9a829e7b43e7b44c2397befb8af9578148 (ls-remote verified); lib 555/555
 - current readings per RESULT-49926.md: match15 15/15 + recursive 9/9 + -i 13/15 (2 registered DIFF) + prefix 14/14 + --files 8/8 + stdin 18/18 vs base + edge 105/105 vs base; 100MB plain output 2.125s (rg 0.266s, 8.0x), -i output 3.488s (rg 0.616s, 5.7x), plain -c 0.970s (rg 0.321s, 3.0x), same-round min of 5 under load 10.4-11.5; still slower than rg
 - excluded as before: corpora, binaries, *.o, caches
+
+## refresh11 (muse 50061)
+refreshed: 2026-12-12 19:00:12 CST on 25027, source dir /media/vdb/ruili/sagrep-rsa
+- sagrep.rsa replaced (-c/-l skip binary whole-text scan): 864 lines, md5 77a86552ff0926f17d7bf2ee73358327
+- sagrep.sla replaced with emitted SLA from rust2asm-i-fold-output-50061 34e784d5004d6982fdc67d485c57d994c8956670 (writeln newline folded into last piece, no empty sentinel, no range-slice guard, fused hit scan bounded): 1631 lines, md5 4a27b9626605fd35741214723fed1317
+- RESULT-50061.md added: 126 lines, md5 648f4d74b1e408cacbd8e87e84c1375d (-i fold/output record)
+- driver branch on sarust remote: rust2asm-i-fold-output-50061 34e784d5004d6982fdc67d485c57d994c8956670 (ls-remote verified); lib 557/557
+- current readings per RESULT-50061.md: match15 15/15 + recursive 9/9 + -i 13/15 (2 registered DIFF) + prefix 14/14 + --files 8/8 + stdin 18/18 vs base + edge 105/105 vs base; 100MB plain output 1.270s (rg 0.217s, 5.9x), -i output 1.831s (rg 0.368s, 5.0x), plain -c 0.868s (rg 0.165s, 5.3x), -i -c 1.069s (rg 0.365s, 2.9x), plain -n 1.930s (rg 0.316s, 6.1x), same-round round-robin min of 5 under load 7.4-11.8; 100MB no-match plain -c 0.919s (base >180s timeout, fused-scan bound fix); still slower than rg
+- excluded as before: corpora, binaries, *.o, caches

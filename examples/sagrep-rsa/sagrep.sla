@@ -548,6 +548,36 @@ fn rsa_buf_write(buf: &Vec<u8>, pos: &i64, s: Str) {
     }
     *pos = (*pos) + s.len as i64;
 }
+fn rsa_buf_write_ln(buf: &Vec<u8>, pos: &i64, s: Str) {
+    if (*pos) + s.len as i64 + 1 > 8192 {
+        rsa_buf_flush(buf, pos);
+    };
+    if s.len + 1 > 8192 {
+        sa_io_write_all(sa_io_stdout(), s.ptr as ptr, s.len);
+        sa_io_write_all(sa_io_stdout(), STR_PTR("\n") as ptr, 1);
+        return;
+    };
+    let p: u64 = (*pos) as u64;
+    let q = &buf[0];
+    let bp = q as u64;
+    let words: u64 = s.len / 8;
+    let sw: &[u64] = __slice_view(s.ptr as ptr, words);
+    let dw: &[u64] = __slice_view((bp + p) as ptr, words);
+    let i: u64 = 0;
+    while i < words {
+        dw[i] = sw[i];
+        i = i + 1;
+    }
+    let view = __slice_view(s.ptr as ptr, s.len);
+    let dv = __slice_view((bp + p) as ptr, s.len + 1);
+    let j: u64 = words * 8;
+    while j < s.len {
+        dv[j] = view[j];
+        j = j + 1;
+    }
+    dv[s.len] = 10;
+    *pos = (*pos) + s.len as i64 + 1;
+}
 fn rsa_buf_push_byte(buf: &Vec<u8>, pos: &i64, b: u8) {
     if (*pos) >= 8192 {
         rsa_buf_flush(buf, pos);
@@ -568,6 +598,14 @@ fn rsa_buf_write_i64(buf: &Vec<u8>, pos: &i64, v: i64) {
     } else {
         rsa_buf_write_u64(buf, pos, v as u64);
     };
+}
+fn rsa_buf_write_u64_ln(buf: &Vec<u8>, pos: &i64, v: u64) {
+    rsa_buf_write_u64(buf, pos, v);
+    rsa_buf_push_byte(buf, pos, 10);
+}
+fn rsa_buf_write_i64_ln(buf: &Vec<u8>, pos: &i64, v: i64) {
+    rsa_buf_write_i64(buf, pos, v);
+    rsa_buf_push_byte(buf, pos, 10);
 }
 
 fn rsa_str_split_collect(s: Str, sep: Str) -> Vec<Str> {
@@ -874,7 +912,7 @@ fn usage() -> i32 {
 }
 
 fn scan_folded(text: Str, pattern: Str, name: Str, show_prefix: bool, show_numbers: bool, count_only: bool, list_only: bool) -> i64 {
-    let binary: bool = rsa_str_contains(text, Str { ptr: STR_PTR("\0") as u64, len: STR_LEN("\0") });
+    let binary: bool = (if (if (!count_only) { (!list_only) } else { false }) { rsa_str_contains(text, Str { ptr: STR_PTR("\0") as u64, len: STR_LEN("\0") }) } else { false });
     let folded = rsa_str_ascii_lower(text);
     let hits: i64 = 0;
     let lineno: i64 = 0;
@@ -936,7 +974,7 @@ fn scan_folded(text: Str, pattern: Str, name: Str, show_prefix: bool, show_numbe
         if __s09_fline_ndl_5.len > 0 && __s09_fline_ndl_5.len <= __s09_fline_pend_5 - __s09_fline_pstart_5 {
             let __s09_fline_hlast_5: u64 = __s09_fline_pend_5 - __s09_fline_ndl_5.len;
             let __s09_fline_hwi_5: u64 = __s09_fline_pstart_5 / 8;
-            while __s09_fline_hwi_5 < __s09_fline_words_5 && __s09_fline_hit_5 == 0 {
+            while __s09_fline_hwi_5 < __s09_fline_words_5 && __s09_fline_hwi_5 * 8 <= __s09_fline_hlast_5 && __s09_fline_hit_5 == 0 {
                 let __s09_fline_hv_5 = __s09_fline_w_5[__s09_fline_hwi_5] ^ __s09_fline_nbcast_5;
                 let __s09_fline_hm_5 = (__s09_fline_hv_5 - __s09_fline_ones_5) & (0 - __s09_fline_hv_5 - 1) & __s09_fline_hi_5;
                 if __s09_fline_hm_5 != 0 {
@@ -978,32 +1016,23 @@ fn scan_folded(text: Str, pattern: Str, name: Str, show_prefix: bool, show_numbe
         if (__s09_fline_hit_5 == 1) {
             hits = (hits + 1);
             if (if (if (!count_only) { (!list_only) } else { false }) { (!binary) } else { false }) {
-                let __ib_guard_0 = rsa_str_slice(text, (offset) as u64, ((offset + str_len(fline))) as u64);
                 let oline = rsa_str_slice(text, (offset) as u64, ((offset + str_len(fline))) as u64);
                 if (if show_prefix { show_numbers } else { false }) {
                     rsa_buf_write(&__bw_out_buf, &__bw_out_pos, name);
                     rsa_buf_write(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR(":") as u64, len: STR_LEN(":") });
                     rsa_buf_write_i64(&__bw_out_buf, &__bw_out_pos, (lineno) as i64);
                     rsa_buf_write(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR(":") as u64, len: STR_LEN(":") });
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, oline);
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR("\n") as u64, len: STR_LEN("\n") });
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR("") as u64, len: STR_LEN("") });
+                    rsa_buf_write_ln(&__bw_out_buf, &__bw_out_pos, oline);
                 } else if show_prefix {
                     rsa_buf_write(&__bw_out_buf, &__bw_out_pos, name);
                     rsa_buf_write(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR(":") as u64, len: STR_LEN(":") });
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, oline);
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR("\n") as u64, len: STR_LEN("\n") });
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR("") as u64, len: STR_LEN("") });
+                    rsa_buf_write_ln(&__bw_out_buf, &__bw_out_pos, oline);
                 } else if show_numbers {
                     rsa_buf_write_i64(&__bw_out_buf, &__bw_out_pos, (lineno) as i64);
                     rsa_buf_write(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR(":") as u64, len: STR_LEN(":") });
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, oline);
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR("\n") as u64, len: STR_LEN("\n") });
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR("") as u64, len: STR_LEN("") });
+                    rsa_buf_write_ln(&__bw_out_buf, &__bw_out_pos, oline);
                 } else {
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, oline);
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR("\n") as u64, len: STR_LEN("\n") });
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR("") as u64, len: STR_LEN("") });
+                    rsa_buf_write_ln(&__bw_out_buf, &__bw_out_pos, oline);
                 };
             };
         };
@@ -1030,7 +1059,7 @@ fn scan(text: Str, pattern: Str, name: Str, show_prefix: bool, show_numbers: boo
     if ignore_case {
         return scan_folded(text, pattern, name, show_prefix, show_numbers, count_only, list_only);
     };
-    let binary: bool = rsa_str_contains(text, Str { ptr: STR_PTR("\0") as u64, len: STR_LEN("\0") });
+    let binary: bool = (if (if (!count_only) { (!list_only) } else { false }) { rsa_str_contains(text, Str { ptr: STR_PTR("\0") as u64, len: STR_LEN("\0") }) } else { false });
     let hits: i64 = 0;
     let lineno: i64 = 0;
     let __bw_out_buf: Vec<u8> = rsa_buf_new();
@@ -1090,7 +1119,7 @@ fn scan(text: Str, pattern: Str, name: Str, show_prefix: bool, show_numbers: boo
         if __s09_line_ndl_6.len > 0 && __s09_line_ndl_6.len <= __s09_line_pend_6 - __s09_line_pstart_6 {
             let __s09_line_hlast_6: u64 = __s09_line_pend_6 - __s09_line_ndl_6.len;
             let __s09_line_hwi_6: u64 = __s09_line_pstart_6 / 8;
-            while __s09_line_hwi_6 < __s09_line_words_6 && __s09_line_hit_6 == 0 {
+            while __s09_line_hwi_6 < __s09_line_words_6 && __s09_line_hwi_6 * 8 <= __s09_line_hlast_6 && __s09_line_hit_6 == 0 {
                 let __s09_line_hv_6 = __s09_line_w_6[__s09_line_hwi_6] ^ __s09_line_nbcast_6;
                 let __s09_line_hm_6 = (__s09_line_hv_6 - __s09_line_ones_6) & (0 - __s09_line_hv_6 - 1) & __s09_line_hi_6;
                 if __s09_line_hm_6 != 0 {
@@ -1137,25 +1166,17 @@ fn scan(text: Str, pattern: Str, name: Str, show_prefix: bool, show_numbers: boo
                     rsa_buf_write(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR(":") as u64, len: STR_LEN(":") });
                     rsa_buf_write_i64(&__bw_out_buf, &__bw_out_pos, (lineno) as i64);
                     rsa_buf_write(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR(":") as u64, len: STR_LEN(":") });
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, line);
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR("\n") as u64, len: STR_LEN("\n") });
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR("") as u64, len: STR_LEN("") });
+                    rsa_buf_write_ln(&__bw_out_buf, &__bw_out_pos, line);
                 } else if show_prefix {
                     rsa_buf_write(&__bw_out_buf, &__bw_out_pos, name);
                     rsa_buf_write(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR(":") as u64, len: STR_LEN(":") });
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, line);
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR("\n") as u64, len: STR_LEN("\n") });
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR("") as u64, len: STR_LEN("") });
+                    rsa_buf_write_ln(&__bw_out_buf, &__bw_out_pos, line);
                 } else if show_numbers {
                     rsa_buf_write_i64(&__bw_out_buf, &__bw_out_pos, (lineno) as i64);
                     rsa_buf_write(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR(":") as u64, len: STR_LEN(":") });
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, line);
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR("\n") as u64, len: STR_LEN("\n") });
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR("") as u64, len: STR_LEN("") });
+                    rsa_buf_write_ln(&__bw_out_buf, &__bw_out_pos, line);
                 } else {
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, line);
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR("\n") as u64, len: STR_LEN("\n") });
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR("") as u64, len: STR_LEN("") });
+                    rsa_buf_write_ln(&__bw_out_buf, &__bw_out_pos, line);
                 };
             };
         };
@@ -1434,8 +1455,7 @@ for __m3_e_idx in 0..len(entries) {
         n = (n + list_dir(Str { ptr: STR_PTR(STRING_BUF_AS_STR(p)) as u64, len: STR_LEN(STRING_BUF_AS_STR(p)) }, err));
     } else if (e.kind == 1) {
         let __s05_view_2 = format("{}", format("{}", e.path));
-        rsa_buf_write(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_2)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_2)) });
-        rsa_buf_write(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR("\n") as u64, len: STR_LEN("\n") });
+        rsa_buf_write_ln(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_2)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_2)) });
         n = (n + 1);
     };
 }

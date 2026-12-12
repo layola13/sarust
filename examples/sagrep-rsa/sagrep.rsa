@@ -162,7 +162,9 @@ fn scan_folded(
     count_only: bool,
     list_only: bool,
 ) -> i64 {
-    let binary: bool = text.contains("\0");
+    // muse 50061: the binary scan is a whole-text pass and only
+    // output mode reads it; -c/-l skip it (short-circuit).
+    let binary: bool = !count_only && !list_only && text.contains("\0");
     let folded = text.to_ascii_lowercase();
     let mut hits: i64 = 0;
     let mut lineno: i64 = 0;
@@ -230,7 +232,9 @@ fn scan(
             list_only,
         );
     }
-    let binary: bool = text.contains("\0");
+    // muse 50061: the binary scan is a whole-text pass and only
+    // output mode reads it; -c/-l skip it (short-circuit).
+    let binary: bool = !count_only && !list_only && text.contains("\0");
     let mut hits: i64 = 0;
     let mut lineno: i64 = 0;
     let mut out = std::io::BufWriter::new(std::io::stdout());

@@ -385,6 +385,57 @@ const ASCII_LOWER_HELPER: &str = r#"fn rsa_str_ascii_lower(s: Str) -> Str {
 }
 "#;
 
+/// Byte-scan search helper (muse 49557, sagrep perf): `.contains()`
+/// and the `.split()` collect helpers search through this helper
+/// instead of the wrap-string extern `sla_string_index_of`. The
+/// extern is a naive per-position `mem.eql` loop in the sa_std
+/// runtime; measured on 25027 with the Debug-built sa of the
+/// sagrep build chain it costs ~67ns/byte on a miss scan (32MB
+/// whole-text `contains("\0")` binary check: +2.16s over read),
+/// which made it the largest single stage of sagrep (plain -c
+/// 100MB 16.5s, -i output form 30.0s against the 30s grid
+/// timeout). This helper is the same naive algorithm over
+/// `__slice_view` bytes (the ASCII_LOWER_HELPER shape, measured
+/// ~8ns/byte including Vec push), so semantics are unchanged:
+/// first index >= `from`, -1 on miss, `from` (clamped to len)
+/// for an empty needle -- exactly the extern's contract.
+const INDEX_OF_HELPER: &str = r#"fn rsa_str_index_of(s: Str, ndl: Str, from: u64) -> i64 {
+    if ndl.len == 0 {
+        if from > s.len {
+            return s.len as i64;
+        };
+        return from as i64;
+    };
+    if ndl.len > s.len {
+        return -1 as i64;
+    };
+    let view = __slice_view(s.ptr as ptr, s.len);
+    let nview = __slice_view(ndl.ptr as ptr, ndl.len);
+    let first = nview[0];
+    let last: u64 = s.len - ndl.len;
+    let i: u64 = from;
+    while i <= last {
+        if view[i] == first {
+            let j: u64 = 1;
+            let ok: bool = true;
+            while j < ndl.len {
+                if view[i + j] != nview[j] {
+                    ok = false;
+                    j = ndl.len;
+                } else {
+                    j = j + 1;
+                };
+            }
+            if ok {
+                return i as i64;
+            };
+        };
+        i = i + 1;
+    }
+    return -1 as i64;
+}
+"#;
+
 /// Desugar helper for `.split()` (D-IMPL-4, muse 42833): `s.split(sep)`
 /// lowers to a call to this helper, emitted once per file when any
 /// `.split()` is used (same pattern as `TRIM_HELPER`). The helper is the
@@ -421,9 +472,13 @@ const ASCII_LOWER_HELPER: &str = r#"fn rsa_str_ascii_lower(s: Str) -> Str {
 /// below (D-IMPL-4-G1, muse 43115).
 const SPLIT_HELPER: &str = r#"fn rsa_str_split_collect(s: Str, sep: Str) -> Vec<Str> {
     let parts: Vec<Str> = Vec::new();
+    if sep.len == 0 {
+        parts.push(s);
+        return parts;
+    };
     let start: u64 = 0;
     while true {
-        let idx = sla_string_index_of(s.ptr as ptr, s.len, sep.ptr as ptr, sep.len, start);
+        let idx = rsa_str_index_of(s, sep, start);
         if idx < 0 {
             parts.push(str_slice(s, start, s.len));
             return parts;
@@ -456,9 +511,13 @@ const SPLIT_HELPER: &str = r#"fn rsa_str_split_collect(s: Str, sep: Str) -> Vec<
 /// (`uses_str_wrap`) plus the str import (`str_slice` / `str_concat`).
 const SPLIT_HELPER_MULTI: &str = r#"fn rsa_str_split_collect_multi(s: Str, sep: Str) -> Vec<Str> {
     let parts: Vec<Str> = Vec::new();
+    if sep.len == 0 {
+        parts.push(s);
+        return parts;
+    };
     let start: u64 = 0;
     while true {
-        let idx = sla_string_index_of(s.ptr as ptr, s.len, sep.ptr as ptr, sep.len, start);
+        let idx = rsa_str_index_of(s, sep, start);
         if idx < 0 {
             parts.push(str_slice(s, start, s.len));
             return parts;
@@ -944,6 +1003,13 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
         // muse 49416: `.to_ascii_lowercase()` lowers to the fold
         // helper `rsa_str_ascii_lower` (see ASCII_LOWER_HELPER).
         out.push_str(ASCII_LOWER_HELPER);
+        out.push('\n');
+    }
+    if cx.uses_index_of {
+        // muse 49557: `.contains()` / `.split()` search helper
+        // `rsa_str_index_of` (see INDEX_OF_HELPER); emitted before
+        // the split collect helpers that call it.
+        out.push_str(INDEX_OF_HELPER);
         out.push('\n');
     }
     if cx.uses_split {
@@ -2309,6 +2375,10 @@ pub(crate) struct Cx {
     /// fold helper `rsa_str_ascii_lower` must be emitted (see
     /// `ASCII_LOWER_HELPER`).
     uses_ascii_lower: bool,
+    /// Set when `.contains()` or a non-empty `.split()` is used
+    /// (muse 49557): the byte-scan helper `rsa_str_index_of` must
+    /// be emitted (see `INDEX_OF_HELPER`).
+    uses_index_of: bool,
     /// Set when a `.split()` with a single-rune separator is used
     /// (D-IMPL-4, muse 42833): the desugar helper
     /// `rsa_str_split_collect` must be emitted (see `SPLIT_HELPER`).
@@ -2437,6 +2507,7 @@ impl Cx {
             uses_str_wrap: false,
             uses_trim: false,
             uses_ascii_lower: false,
+            uses_index_of: false,
             uses_split: false,
             uses_split_multi: false,
             uses_split_empty: false,
@@ -4084,7 +4155,8 @@ impl Cx {
                 // plus the wrap/string.sla import.
                 if name == "contains" {
                     self.uses_str_view = true;
-                    self.uses_str_wrap = true;
+                    // muse 49557: byte-scan helper, no wrap extern.
+                    self.uses_index_of = true;
                 }
                 // D-IMPL-4 (muse 42833): `.split()` lowers to the
                 // desugar helper `rsa_str_split_collect`, which needs
@@ -4110,12 +4182,12 @@ impl Cx {
                         self.uses_split_empty = true;
                     } else if args.iter().any(|a| split_sep_is_multi(a)) {
                         self.uses_split_multi = true;
-                        self.uses_str_wrap = true;
+                        // muse 49557: byte-scan helper, no wrap extern.
+                        self.uses_index_of = true;
                     } else {
                         self.uses_split = true;
-                        // muse 49323: single-rune arm is index_of
-                        // shaped now, needs wrap/string.sla too.
-                        self.uses_str_wrap = true;
+                        // muse 49557: byte-scan helper, no wrap extern.
+                        self.uses_index_of = true;
                     }
                 }
                 // D-IMPL-3 (muse 42420): `.trim()` lowers to the
@@ -4972,68 +5044,6 @@ fn lower_str_view_arg(
     })
 }
 
-/// (ptr, len) parts of a proven-string expression for the wrap-string
-/// externs (D-IMPL-3 N03 `contains`, muse 42420): a raw slice
-/// contributes `STR_PTR(x)` / `STR_LEN(x)`; a raw buffer contributes
-/// the `STRING_BUF_AS_STR` form (D-IMPL-4-F1: a direct `STR_LEN` would
-/// read its capacity); a Str contributes `x.ptr as ptr` / `x.len`
-/// (a bare local only, or `&raw` recursing into the inner). A bare
-/// local or literal only — a computed value would evaluate twice, S05.
-/// Anything else is a loud rejection, not a guessed view.
-#[allow(clippy::too_many_arguments)]
-fn str_ptr_len_parts(
-    e: &Expr,
-    kind: StrKind,
-    in_main: bool,
-    fname: &str,
-    ret_ty: &str,
-    cur: &[String],
-    locals: &HashSet<String>,
-    local_strs: &HashMap<String, StrKind>,
-    cx: &Cx,
-) -> RsaResult<(String, String)> {
-    match kind {
-        StrKind::Raw | StrKind::RawBuf => {
-            if !is_view_coercible(e) {
-                return Err(RsaError::lower(format!(
-                    "in fn '{fname}': `.contains()` receiver/pattern must be a local String binding or a string literal (a computed String value has no proven view here - bind it to a `let` first)"
-                )));
-            }
-            let lowered = lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
-            if kind == StrKind::RawBuf {
-                Ok((
-                    format!("STR_PTR(STRING_BUF_AS_STR({lowered}))"),
-                    format!("STR_LEN(STRING_BUF_AS_STR({lowered}))"),
-                ))
-            } else {
-                Ok((format!("STR_PTR({lowered})"), format!("STR_LEN({lowered})")))
-            }
-        }
-        StrKind::Str => {
-            // `&raw` recurses into the inner: the view is of the inner.
-            if let Expr::Ref { mutable, inner } = e {
-                if !mutable {
-                    if let Some(inner_kind) = expr_str_kind(inner, local_strs, cur, cx) {
-                        if inner_kind.is_raw() {
-                            return str_ptr_len_parts(
-                                inner, inner_kind, in_main, fname, ret_ty, cur, locals,
-                                local_strs, cx,
-                            );
-                        }
-                    }
-                }
-            }
-            if !matches!(e, Expr::Path(_)) {
-                return Err(RsaError::lower(format!(
-                    "in fn '{fname}': `.contains()` receiver/pattern must be a local `&str` binding (a computed Str value has no proven view here - bind it to a `let` first)"
-                )));
-            }
-            let lowered = lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
-            Ok((format!("{lowered}.ptr as ptr"), format!("{lowered}.len")))
-        }
-    }
-}
-
 /// Str view expression of a proven-string expression (D-IMPL-3 N04a
 /// `trim`, muse 42420): a raw slice contributes
 /// `Str { ptr: STR_PTR(x) as u64, len: STR_LEN(x) }`; a raw buffer
@@ -5041,9 +5051,8 @@ fn str_ptr_len_parts(
 /// contributes the local itself (a bare local only, or `&raw`
 /// recursing into the inner). A bare local or literal only — a computed
 /// value would evaluate twice, S05. Anything else is a loud rejection,
-/// not a guessed view. (Sibling of `str_ptr_len_parts`, which returns the
-/// (ptr, len) parts for the wrap externs; trim needs the whole view
-/// for the guarded helper.)
+/// not a guessed view. (muse 49557: also the `.contains()`
+/// haystack/needle view for `rsa_str_index_of`.)
 #[allow(clippy::too_many_arguments)]
 fn str_view_expr(
     e: &Expr,
@@ -14869,15 +14878,18 @@ fn lower_expr(
                         )));
                     }
                 };
-                let (hay_ptr, hay_len) = str_ptr_len_parts(
-                    recv, recv_kind, in_main, fname, ret_ty, cur, locals, local_strs, cx,
+                // muse 49557: search through the byte-scan helper
+                // `rsa_str_index_of` over Str views, not the
+                // wrap-string extern (see INDEX_OF_HELPER).
+                let hay = str_view_expr(
+                    recv, recv_kind, ".contains()", in_main, fname, ret_ty, cur, locals,
+                    local_strs, cx,
                 )?;
-                let (ndl_ptr, ndl_len) = str_ptr_len_parts(
-                    arg, arg_kind, in_main, fname, ret_ty, cur, locals, local_strs, cx,
+                let ndl = str_view_expr(
+                    arg, arg_kind, ".contains()", in_main, fname, ret_ty, cur, locals,
+                    local_strs, cx,
                 )?;
-                return Ok(format!(
-                    "(sla_string_index_of({hay_ptr}, {hay_len}, {ndl_ptr}, {ndl_len}, 0) >= 0)"
-                ));
+                return Ok(format!("(rsa_str_index_of({hay}, {ndl}, 0) >= 0)"));
             }
             // D-IMPL-3 (muse 42420): `.chars()` only lowers as a
             // `for..in` iterable (see `lower_for`); in value position
@@ -18446,7 +18458,9 @@ mod tests {
         );
         assert!(sla.contains("fn rsa_str_split_collect_multi(s: Str, sep: Str) -> Vec<Str> {"), "{sla}");
         assert!(sla.contains("let __s09_part_parts: Vec<Str> = rsa_str_split_collect_multi(Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) }, Str { ptr: STR_PTR(\"::\") as u64, len: STR_LEN(\"::\") });"), "{sla}");
-        assert!(sla.contains("@import \"sla_std/wrap/string.sla\""), "{sla}");
+        // muse 49557: byte-scan helper instead of the wrap extern.
+        assert!(sla.contains("fn rsa_str_index_of(s: Str, ndl: Str, from: u64) -> i64 {"), "{sla}");
+        assert!(!sla.contains("@import \"sla_std/wrap/string.sla\""), "{sla}");
         assert!(!sla.contains("fn rsa_str_split_collect(s: Str, sep: Str) -> Vec<Str> {"), "{sla}");
         assert!(!sla.contains("= rsa_str_split_collect("), "{sla}");
     }
@@ -18458,7 +18472,8 @@ mod tests {
         );
         assert!(sla.contains("let parts: Vec<Str> = rsa_str_split_collect_multi(Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) }, Str { ptr: STR_PTR(\"::\") as u64, len: STR_LEN(\"::\") });"), "{sla}");
         assert!(sla.contains("fn rsa_str_split_collect_multi(s: Str, sep: Str) -> Vec<Str> {"), "{sla}");
-        assert!(sla.contains("@import \"sla_std/wrap/string.sla\""), "{sla}");
+        assert!(sla.contains("fn rsa_str_index_of(s: Str, ndl: Str, from: u64) -> i64 {"), "{sla}");
+        assert!(!sla.contains("@import \"sla_std/wrap/string.sla\""), "{sla}");
     }
 
     #[test]
@@ -18485,9 +18500,10 @@ mod tests {
         );
         assert!(sla.contains("rsa_str_split_collect(Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) }, str_from_rune(10))"), "{sla}");
         assert!(!sla.contains("fn rsa_str_split_collect_multi("), "{sla}");
-        // muse 49323: single-rune arm is index_of shaped, so the
-        // wrap/string import is present now.
-        assert!(sla.contains("@import \"sla_std/wrap/string.sla\""), "{sla}");
+        // muse 49557: single-rune arm searches via the byte-scan
+        // helper, so no wrap/string import.
+        assert!(sla.contains("fn rsa_str_index_of(s: Str, ndl: Str, from: u64) -> i64 {"), "{sla}");
+        assert!(!sla.contains("@import \"sla_std/wrap/string.sla\""), "{sla}");
     }
 
     #[test]
@@ -18801,10 +18817,12 @@ mod tests {
             "fn main() -> i32 { let s = format!(\"hello\"); if s.contains(\"ell\") { println!(\"yes\"); } else { println!(\"no\"); } return 0; }",
         );
         assert!(
-            sla.contains("sla_string_index_of(STR_PTR(STRING_BUF_AS_STR(s)), STR_LEN(STRING_BUF_AS_STR(s)), STR_PTR(\"ell\"), STR_LEN(\"ell\"), 0) >= 0"),
+            sla.contains("rsa_str_index_of(Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) }, Str { ptr: STR_PTR(\"ell\") as u64, len: STR_LEN(\"ell\") }, 0) >= 0"),
             "{sla}"
         );
-        assert!(sla.contains("@import \"sla_std/wrap/string.sla\""), "{sla}");
+        // muse 49557: byte-scan helper instead of the wrap extern.
+        assert!(sla.contains("fn rsa_str_index_of(s: Str, ndl: Str, from: u64) -> i64 {"), "{sla}");
+        assert!(!sla.contains("@import \"sla_std/wrap/string.sla\""), "{sla}");
         assert!(sla.contains("@import \"sa_std/string.sa\""), "{sla}");
     }
 
@@ -18814,7 +18832,7 @@ mod tests {
             "fn main() -> i32 { let t = format!(\"hello\"); let s = &t; if s.contains(\"ell\") { println!(\"yes\"); } else { println!(\"no\"); } return 0; }",
         );
         assert!(
-            sla.contains("sla_string_index_of(s.ptr as ptr, s.len, STR_PTR(\"ell\"), STR_LEN(\"ell\"), 0) >= 0"),
+            sla.contains("rsa_str_index_of(s, Str { ptr: STR_PTR(\"ell\") as u64, len: STR_LEN(\"ell\") }, 0) >= 0"),
             "{sla}"
         );
     }
@@ -18825,7 +18843,7 @@ mod tests {
             "fn main() -> i32 { let s = format!(\"hello\"); let n = format!(\"ell\"); if s.contains(&n) { println!(\"yes\"); } else { println!(\"no\"); } return 0; }",
         );
         assert!(
-            sla.contains("sla_string_index_of(STR_PTR(STRING_BUF_AS_STR(s)), STR_LEN(STRING_BUF_AS_STR(s)), STR_PTR(STRING_BUF_AS_STR(n)), STR_LEN(STRING_BUF_AS_STR(n)), 0) >= 0"),
+            sla.contains("rsa_str_index_of(Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) }, Str { ptr: STR_PTR(STRING_BUF_AS_STR(n)) as u64, len: STR_LEN(STRING_BUF_AS_STR(n)) }, 0) >= 0"),
             "{sla}"
         );
     }
@@ -19646,7 +19664,7 @@ mod tests {
             "fn main() -> i32 { let s = format!(\"{}{}\", \"a\", \"b\"); let n = format!(\"{}\", \"b\"); if s.contains(&n) { println!(\"yes\"); } else { println!(\"no\"); } return 0; }",
         );
         assert!(
-            sla.contains("sla_string_index_of(STR_PTR(STRING_BUF_AS_STR(s)), STR_LEN(STRING_BUF_AS_STR(s)), STR_PTR(STRING_BUF_AS_STR(n)), STR_LEN(STRING_BUF_AS_STR(n)), 0)"),
+            sla.contains("rsa_str_index_of(Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) }, Str { ptr: STR_PTR(STRING_BUF_AS_STR(n)) as u64, len: STR_LEN(STRING_BUF_AS_STR(n)) }, 0)"),
             "{sla}"
         );
     }

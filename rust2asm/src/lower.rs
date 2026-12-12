@@ -363,19 +363,21 @@ const TRIM_HELPER: &str = r#"fn rsa_str_trim_guarded(sv: Str) -> Str {
 /// copied unchanged, so non-ASCII text is preserved byte for byte --
 /// unlike `.to_lowercase()` (full Unicode), which stays unimplemented
 /// and loudly rejected. Byte-wise via `str_byte_at` + Vec<u8> push +
-/// `str_from_bytes_v` (the fs-read accumulation shape), never the
+/// `str_from_bytes_v` (the fs-read accumulation shape; bytes read
+/// through a `__slice_view`, not a per-byte extern call), never the
 /// per-rune str_from_rune+str_concat shape measured at ~330us/char
-/// in muse 49323. Needs the str import (`str_byte_at` /
+/// in muse 49323. Needs the str import (
 /// `str_from_bytes_v`) plus the Vec import.
 const ASCII_LOWER_HELPER: &str = r#"fn rsa_str_ascii_lower(s: Str) -> Str {
     let bytes: Vec<u8> = Vec::new();
+    let view = __slice_view(s.ptr as ptr, s.len);
     let i: u64 = 0;
     while i < s.len {
-        let b = str_byte_at(s, i);
+        let b = view[i];
         if b >= 65 && b <= 90 {
-            bytes.push((b + 32) as u8);
+            bytes.push(b + 32);
         } else {
-            bytes.push(b as u8);
+            bytes.push(b);
         };
         i = i + 1;
     }

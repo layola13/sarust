@@ -24,9 +24,9 @@ use crate::ast::{
 use crate::error::{RsaError, RsaResult};
 use crate::lexer::{lex, Tok, Token};
 
-/// print!/println!/eprintln!/format! are builtin syntax forms, not macros
+/// print!/println!/eprintln!/format!/write!/writeln! are builtin syntax forms, not macros
 /// (muse 32350(a)): the frontend lowers them by hand to rsa_std calls.
-const BUILTIN_PRINTS: &[&str] = &["print", "println", "eprintln", "format"];
+const BUILTIN_PRINTS: &[&str] = &["print", "println", "eprintln", "format", "write", "writeln"];
 
 pub fn parse_source(src: &str) -> RsaResult<File> {
     let toks = lex(src)?;
@@ -1576,7 +1576,7 @@ impl Parser {
                             }
                             return Err(self.err(
                                 &bang,
-                                format!("macro invocation '{last}!' is rejected: rust2asm supports no macros; use rsa_std function calls instead (builtin print!/println!/eprintln!/format! forms are the only exception)"),
+                                format!("macro invocation '{last}!' is rejected: rust2asm supports no macros; use rsa_std function calls instead (builtin print!/println!/eprintln!/format!/write!/writeln! forms are the only exception)"),
                             ));
                         }
                         Ok(Expr::Path(path))

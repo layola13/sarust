@@ -2,7 +2,10 @@
 //!
 //! Scope: `fn` items, `let` / `return` / expression statements, scalar
 //! expressions, plain calls, `if`/`else` and `while` as statements, the
-//! builtin `println!` / `format!` forms, `std::env::args().count()` and
+//! builtin `println!` / `format!` forms, batch output (muse 49623):
+//! `std::io::BufWriter::new(std::io::stdout())` bound with `let mut`,
+//! `write!` / `writeln!` into it and `.flush()` (see
+//! `BUFWRITER_HELPER`), `std::env::args().count()` and
 //! `std::process::exit()` as hand-lowered builtins; IO surface
 //! (muse 49029): `std::env::args().collect()`,
 //! `std::fs::read_to_string(path)` and
@@ -433,6 +436,98 @@ const INDEX_OF_HELPER: &str = r#"fn rsa_str_index_of(s: Str, ndl: Str, from: u64
         i = i + 1;
     }
     return -1 as i64;
+}
+"#;
+
+/// Batch-output helper (muse 49623): `std::io::BufWriter::new(
+/// std::io::stdout())` + `write!` / `writeln!` + `.flush()`, the
+/// canonical native Rust buffered-output form. Why it exists:
+/// per-line `println!` lowers to `println("{}", format!(...))` --
+/// two format passes plus a write per line, measured ~2.9us/line
+/// (muse 49557) and the largest remaining term of sagrep's output
+/// form; `String::push_str` accumulation is not a substitute, it
+/// lowers to `format!("{}{}", s, x)` / `str_concat`, a fresh
+/// owned-buffer allocation copying the whole accumulator per call
+/// (measured 32MB in 32-line blocks 7.3s, 256-line blocks 49.3s,
+/// vs 2.2s per-line println, muse 49623 probes). The writer is
+/// two synthetic bindings (the split-iterator shape): a
+/// pre-sized `Vec<u8>` (8192 zero bytes pushed once, the native BufWriter default capacity) and a
+/// position. Append is index assignment into the pre-sized
+/// buffer, not `push` (measured 32MB append+flush 0.94s total
+/// incl. read/split vs 1.59s for the push/pop shape and 2.19s
+/// println); flush is one `sa_io_write_all(sa_io_stdout(), ..)`
+/// per block and resets the position, reusing the allocation.
+/// A single write larger than the buffer flushes first, then
+/// writes the span directly. `write!`/`writeln!` with plain
+/// `{}` holes append piece by piece (literal / string view /
+/// integer rendered straight into the buffer by
+/// `rsa_buf_write_i64`/`rsa_buf_write_u64`): a `format!` temp
+/// per line would keep the measured ~14us/call integer-format
+/// cost of the SLA fmt runtime (muse 49623 probe: format of
+/// `"{}:{}"` with an i64 is 8.46s/500k lines vs 0.89s with two
+/// strings), which is what made `-n`/prefix output ~29s/100MB
+/// even buffered. Non-plain specs and unprovable argument
+/// shapes fall back to the format! temp route. Deviations, named: only the
+/// stdout sink, only a `let mut` local in the same fn (no
+/// passing/returning/storing the writer in v1), no drop-flush
+/// (an explicit `.flush()` is required, unlike native
+/// BufWriter), and `write!`/`writeln!`/`.flush()` return `()`
+/// in the subset instead of `io::Result<()>` (write errors are
+/// not surfaced; `sa_io_write_all` status is dropped, like
+/// `sa_print_bytes` on the println path).
+const BUFWRITER_HELPER: &str = r#"fn rsa_buf_new() -> Vec<u8> {
+    let buf: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < 8192 {
+        buf.push(0);
+        i = i + 1;
+    }
+    return buf;
+}
+fn rsa_buf_flush(buf: &Vec<u8>, pos: &i64) {
+    if (*pos) > 0 {
+        let q = &buf[0];
+        let bp = q as u64;
+        sa_io_write_all(sa_io_stdout(), bp as ptr, (*pos) as u64);
+        *pos = 0;
+    };
+}
+fn rsa_buf_write(buf: &Vec<u8>, pos: &i64, s: Str) {
+    if (*pos) + s.len as i64 > 8192 {
+        rsa_buf_flush(buf, pos);
+    };
+    if s.len > 8192 {
+        sa_io_write_all(sa_io_stdout(), s.ptr as ptr, s.len);
+        return;
+    };
+    let view = __slice_view(s.ptr as ptr, s.len);
+    let i: u64 = 0;
+    while i < s.len {
+        buf[(*pos) as u64] = view[i];
+        *pos = (*pos) + 1;
+        i = i + 1;
+    }
+}
+fn rsa_buf_push_byte(buf: &Vec<u8>, pos: &i64, b: u8) {
+    if (*pos) >= 8192 {
+        rsa_buf_flush(buf, pos);
+    };
+    buf[(*pos) as u64] = b;
+    *pos = (*pos) + 1;
+}
+fn rsa_buf_write_u64(buf: &Vec<u8>, pos: &i64, v: u64) {
+    if v >= 10 {
+        rsa_buf_write_u64(buf, pos, v / 10);
+    };
+    rsa_buf_push_byte(buf, pos, (48 + (v % 10)) as u8);
+}
+fn rsa_buf_write_i64(buf: &Vec<u8>, pos: &i64, v: i64) {
+    if v < 0 {
+        rsa_buf_push_byte(buf, pos, 45);
+        rsa_buf_write_u64(buf, pos, (0 - (v + 1)) as u64 + 1);
+    } else {
+        rsa_buf_write_u64(buf, pos, v as u64);
+    };
 }
 "#;
 
@@ -925,13 +1020,16 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
         // STR_PTR/STR_LEN macros, which arrive via sa_std/string.sa.
         out.push_str("@import \"sa_std/string.sa\"\n");
     }
-    if cx.uses_arith_div || cx.uses_arith_rem || !cx.index_elem_tys.is_empty() {
+    if cx.uses_arith_div || cx.uses_arith_rem || !cx.index_elem_tys.is_empty() || cx.uses_bufwriter {
         // Cluster 7 closing (muse 47039): the arith panic helper
         // needs sa_io_write_all/sa_io_stderr (io.sai), sa_sys_exit
         // (os/process.sai) and the STR_PTR/STR_LEN macros
         // (string.sa, unless already imported above). Cluster 10
         // (muse 47092) reuses the same path for index OOB (code 32).
-        out.push_str("@import \"sa_std/io/io.sai\"\n@import \"sa_std/os/process.sai\"\n");
+        out.push_str("@import \"sa_std/io/io.sai\"\n");
+        if cx.uses_arith_div || cx.uses_arith_rem || !cx.index_elem_tys.is_empty() {
+            out.push_str("@import \"sa_std/os/process.sai\"\n");
+        }
         if !cx.uses_str_view {
             out.push_str("@import \"sa_std/string.sa\"\n");
         }
@@ -967,7 +1065,7 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     }
     if cx.uses_print || cx.uses_args || cx.uses_args_collect || cx.uses_format || cx.uses_option || cx.uses_result
         || cx.uses_vec || cx.uses_str || cx.uses_str_view || cx.uses_str_wrap
-        || cx.uses_arith_div || cx.uses_arith_rem || cx.uses_fs_read || cx.uses_fs_read_dir || cx.uses_stdin_read
+        || cx.uses_arith_div || cx.uses_arith_rem || cx.uses_fs_read || cx.uses_fs_read_dir || cx.uses_stdin_read || cx.uses_bufwriter
         || !cx.index_elem_tys.is_empty()
         || !pkg_imports.is_empty()
     {
@@ -1010,6 +1108,11 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
         // `rsa_str_index_of` (see INDEX_OF_HELPER); emitted before
         // the split collect helpers that call it.
         out.push_str(INDEX_OF_HELPER);
+        out.push('\n');
+    }
+    if cx.uses_bufwriter {
+        // muse 49623: batch-output helpers (see BUFWRITER_HELPER).
+        out.push_str(BUFWRITER_HELPER);
         out.push('\n');
     }
     if cx.uses_split {
@@ -2379,6 +2482,10 @@ pub(crate) struct Cx {
     /// (muse 49557): the byte-scan helper `rsa_str_index_of` must
     /// be emitted (see `INDEX_OF_HELPER`).
     uses_index_of: bool,
+    /// Set when batch output is used (muse 49623):
+    /// `std::io::BufWriter::new(std::io::stdout())` / `write!` /
+    /// `writeln!` / `.flush()` (see `BUFWRITER_HELPER`).
+    uses_bufwriter: bool,
     /// Set when a `.split()` with a single-rune separator is used
     /// (D-IMPL-4, muse 42833): the desugar helper
     /// `rsa_str_split_collect` must be emitted (see `SPLIT_HELPER`).
@@ -2508,6 +2615,7 @@ impl Cx {
             uses_trim: false,
             uses_ascii_lower: false,
             uses_index_of: false,
+            uses_bufwriter: false,
             uses_split: false,
             uses_split_multi: false,
             uses_split_empty: false,
@@ -2864,8 +2972,16 @@ impl Cx {
         match segs[0] {
             "rsa_std" => return Ok(UseResolve::Ignored),
             "std" => {
+                // Batch output (muse 49623): `use std::io::Write;`
+                // is the trait import native Rust requires for
+                // write!/writeln!/.flush() on a BufWriter; it is
+                // validated and otherwise ignored (the rsa_std
+                // shape). Every other std import stays rejected.
+                if path == "std::io::Write" {
+                    return Ok(UseResolve::Ignored);
+                }
                 return Err(RsaError::lower(format!(
-                    "use of '{path}' is rejected: only 'rsa_std' may be imported from outside the crate in rust2asm v1 (in-crate modules and Cargo.toml path dependencies are the other roots)"
+                    "use of '{path}' is rejected: only 'rsa_std' may be imported from outside the crate in rust2asm v1 (in-crate modules and Cargo.toml path dependencies are the other roots; `use std::io::Write;` for BufWriter batch output is the one exception, muse 49623)"
                 )));
             }
             _ => {}
@@ -3970,6 +4086,21 @@ impl Cx {
                 if name == "println" || name == "format" {
                     self.uses_print = true;
                 }
+                // Batch output (muse 49623): write!/writeln! into a
+                // BufWriter lower to the rsa_buf_* helpers, which
+                // need io.sai (sa_io_write_all/sa_io_stdout), the
+                // Vec import (pre-sized buffer), str.sla (Str) and
+                // string.sa (STR_PTR/STR_LEN for the newline view
+                // and argument views); the format route needs the
+                // print/fmt imports like print! does.
+                if name == "write" || name == "writeln" {
+                    self.uses_bufwriter = true;
+                    self.uses_print = true;
+                    self.uses_format = true;
+                    self.uses_str = true;
+                    self.uses_str_view = true;
+                    self.uses_vec = true;
+                }
                 if name == "format" {
                     self.uses_format = true;
                 }
@@ -3979,8 +4110,11 @@ impl Cx {
                 // only has to be a superset of what lowering uses).
                 // `print!` is included: hoist turns it into a
                 // format! whose fmt the scan would otherwise miss.
-                if matches!(name.as_str(), "println" | "format" | "print") {
-                    if let Some(Expr::Str(fmt)) = args.first() {
+                if matches!(name.as_str(), "println" | "format" | "print" | "write" | "writeln") {
+                    // write!/writeln! carry the writer first; the
+                    // format literal is the second argument.
+                    let fmt_at = if matches!(name.as_str(), "write" | "writeln") { 1 } else { 0 };
+                    if let Some(Expr::Str(fmt)) = args.get(fmt_at) {
                         if let Ok(segs) = parse_fmt(fmt, "<scan>") {
                             let mut any = false;
                             let mut implicit: usize = 0;
@@ -3996,12 +4130,12 @@ impl Cx {
                                     // returning char counts too).
                                     let resolved: Option<&Expr> = match arg {
                                         FmtArgRef::Implicit => {
-                                            let a = args.get(1 + implicit);
+                                            let a = args.get(fmt_at + 1 + implicit);
                                             implicit += 1;
                                             a
                                         }
                                         FmtArgRef::Positional(n) => {
-                                            args.get(1 + *n)
+                                            args.get(fmt_at + 1 + *n)
                                         }
                                         FmtArgRef::Named(nm) => {
                                             if self
@@ -4215,6 +4349,16 @@ impl Cx {
                 if name == "pop" {
                     self.uses_option = true;
                 }
+                // Batch output (muse 49623): `.flush()` on a
+                // BufWriter lowers to rsa_buf_flush (superset: the
+                // scan cannot prove the receiver, lowering rejects
+                // a non-writer receiver loudly).
+                if name == "flush" {
+                    self.uses_bufwriter = true;
+                    self.uses_str = true;
+                    self.uses_str_view = true;
+                    self.uses_vec = true;
+                }
                 // D-IMPL-4-G3 (muse 43317): `it.next()` emits
                 // `Some(...)` / `None`, and `it.next().unwrap_or(..)`
                 // emits a `Some` / `None` match — both need the
@@ -4263,6 +4407,12 @@ impl Cx {
                             self.uses_str_view = true;
                             self.uses_vec = true;
                             self.uses_result = true;
+                        }
+                        "std::io::BufWriter::new" => {
+                            self.uses_bufwriter = true;
+                            self.uses_str = true;
+                            self.uses_str_view = true;
+                            self.uses_vec = true;
                         }
                         "std::io::read_to_string" => {
                             self.uses_stdin_read = true;
@@ -4567,6 +4717,18 @@ fn collect_locals_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
                             out.insert(split_iter_parts_name(name));
                             out.insert(split_iter_idx_name(name));
                         }
+                    }
+                    // Batch output (muse 49623): a BufWriter
+                    // binding `let mut <name> =
+                    // std::io::BufWriter::new(std::io::stdout())`
+                    // also declares its two synthetic bindings
+                    // (see the Stmt::Let arm in `lower_stmt`), so
+                    // the writer guards can tell a writer name
+                    // from any other local by the synthetic
+                    // `buf` name alone (split-iterator shape).
+                    if is_bufwriter_init(e) {
+                        out.insert(bufwriter_buf_name(name));
+                        out.insert(bufwriter_pos_name(name));
                     }
                 }
             }
@@ -5301,6 +5463,35 @@ fn split_call_views(
 /// `lower_expr` can derive them without a threaded table (the
 /// lowering carries no iterator map — see `is_split_iter`).
 /// `__g3_<it>_v` is the per-call temp inside the `next()` if-branch.
+fn bufwriter_buf_name(w: &str) -> String {
+    format!("__bw_{w}_buf")
+}
+
+fn bufwriter_pos_name(w: &str) -> String {
+    format!("__bw_{w}_pos")
+}
+
+fn is_bufwriter(name: &str, locals: &HashSet<String>) -> bool {
+    locals.contains(&bufwriter_buf_name(name))
+}
+
+/// The exact batch-output construction (muse 49623):
+/// `std::io::BufWriter::new(std::io::stdout())`. Any other sink
+/// or constructor (`with_capacity`, a File, `io::stderr()`) is a
+/// loud rejection at the let site, not a silent stdout writer.
+fn is_bufwriter_init(e: &Expr) -> bool {
+    match e {
+        Expr::Call { func, args, .. } => {
+            args.len() == 1
+                && matches!(func.as_ref(), Expr::Path(p) if p == "std::io::BufWriter::new")
+                && matches!(&args[0], Expr::Call { func: f2, args: a2, .. }
+                    if a2.is_empty()
+                        && matches!(f2.as_ref(), Expr::Path(p2) if p2 == "std::io::stdout"))
+        }
+        _ => false,
+    }
+}
+
 fn split_iter_parts_name(it: &str) -> String {
     format!("__g3_{it}_parts")
 }
@@ -5700,6 +5891,15 @@ fn collect_local_strs_expr(
                 {
                     out.insert(var.clone(), StrKind::Str);
                 }
+                // Batch output (muse 49623): a `for part in
+                // s.split(sep)` loop variable is a Str view (the
+                // lower_for split arm already records this for
+                // the body; recording it here too lets the hoist
+                // pass prove `writeln!(out, "{}", part)` takes
+                // the direct-view append, no format! copy).
+                if name == "split" && args.len() == 1 {
+                    out.insert(var.clone(), StrKind::Str);
+                }
             }
             collect_local_strs_expr(iter, out, cur, cx);
             collect_local_strs_stmts(body, out, cur, cx);
@@ -5776,12 +5976,112 @@ fn needs_str_temp(e: &Expr, kinds: &HashMap<String, StrKind>, cur: &[String], cx
     !matches!(e, Expr::Str(_) | Expr::Path(_)) && expr_str_kind(e, kinds, cur, cx).is_some()
 }
 
+/// Batch output (muse 49623): piece-wise append statements for a
+/// statement `write!(out, fmt, args)` / `writeln!(..)` whose
+/// format is plain `{}` holes over provable pieces (literal /
+/// string local / integer local-or-literal-or-cast). Returns
+/// None for any other shape; the caller falls back to the
+/// format! temp route, so semantics never depend on this
+/// optimization. Integer pieces render straight into the
+/// buffer (rsa_buf_write_i64/u64) instead of through the SLA
+/// fmt runtime's integer formatting.
+fn bufwriter_pieces(
+    name: &str,
+    args: &[Expr],
+    kinds: &HashMap<String, StrKind>,
+    tys: &HashMap<String, String>,
+    cur: &[String],
+    cx: &Cx,
+) -> Option<Vec<Stmt>> {
+    let writer = args.first()?.clone();
+    if !matches!(&writer, Expr::Path(_)) {
+        return None;
+    }
+    let fmt = match args.get(1) {
+        Some(Expr::Str(f)) => f.clone(),
+        _ => return None,
+    };
+    let segs = parse_fmt(&fmt, "<write>").ok()?;
+    let rest = &args[2..];
+    let mut implicit: usize = 0;
+    let mut used: Vec<bool> = vec![false; rest.len()];
+    let mut out: Vec<Stmt> = Vec::new();
+    let push = |out: &mut Vec<Stmt>, internal: &str, value: Expr| {
+        out.push(Stmt::Expr(Expr::BuiltinPrint {
+            name: internal.to_string(),
+            args: vec![writer.clone(), value],
+        }));
+    };
+    for seg in &segs {
+        match seg {
+            FmtSeg::Lit(text) => {
+                if !text.is_empty() {
+                    push(&mut out, "write_str", Expr::Str(text.clone()));
+                }
+            }
+            FmtSeg::Hole { arg, spec, .. } => {
+                if !spec.is_plain() {
+                    return None;
+                }
+                let resolved: Expr = match arg {
+                    FmtArgRef::Implicit => {
+                        let a = rest.get(implicit)?.clone();
+                        used[implicit] = true;
+                        implicit += 1;
+                        a
+                    }
+                    FmtArgRef::Positional(n) => {
+                        let a = rest.get(*n)?.clone();
+                        used[*n] = true;
+                        a
+                    }
+                    FmtArgRef::Named(nm) => Expr::Path(nm.clone()),
+                };
+                match &resolved {
+                    Expr::Str(_) => push(&mut out, "write_str", resolved),
+                    Expr::Path(_)
+                        if expr_str_kind(&resolved, kinds, cur, cx).is_some() =>
+                    {
+                        push(&mut out, "write_str", resolved)
+                    }
+                    Expr::Path(_) | Expr::Int(_) | Expr::Cast(_, _) | Expr::Unary(_, _) => {
+                        let ty = infer_expr_ty(&resolved, tys, cur, cx)?;
+                        let norm = norm_ty(&ty);
+                        if matches!(
+                            norm.as_str(),
+                            "i8" | "i16" | "i32" | "i64" | "isize"
+                        ) {
+                            push(&mut out, "write_int", resolved)
+                        } else if matches!(
+                            norm.as_str(),
+                            "u8" | "u16" | "u32" | "u64" | "usize"
+                        ) {
+                            push(&mut out, "write_uint", resolved)
+                        } else {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+        }
+    }
+    if used.iter().any(|u| !u) {
+        return None;
+    }
+    if name == "writeln" {
+        push(&mut out, "write_str", Expr::Str("\\n".to_string()));
+    }
+    Some(out)
+}
+
 fn hoist_str_views(f: &mut FnItem, cur: &[String], cx: &Cx) {
     let ret_is_str = f.ret.as_deref().map(ty_is_str).unwrap_or(false);
     let kinds = collect_local_strs(f, cur, cx);
+    let tys = collect_local_tys(f, cur, cx);
     let mut taken: HashSet<String> = collect_locals(f);
     let mut next = 0usize;
-    hoist_stmts(&mut f.body, cur, cx, &kinds, ret_is_str, &mut taken, &mut next);
+    hoist_stmts(&mut f.body, cur, cx, &kinds, &tys, ret_is_str, &mut taken, &mut next);
 }
 
 fn fresh_view_temp(taken: &mut HashSet<String>, next: &mut usize) -> String {
@@ -5799,6 +6099,7 @@ fn hoist_stmts(
     cur: &[String],
     cx: &Cx,
     kinds: &HashMap<String, StrKind>,
+    tys: &HashMap<String, String>,
     ret_is_str: bool,
     taken: &mut HashSet<String>,
     next: &mut usize,
@@ -5821,7 +6122,7 @@ fn hoist_stmts(
                             init: Some(orig),
                         });
                     } else {
-                        hoist_expr(init_expr, Some(&mut sink), ret_is_str, cur, cx, kinds, taken, next);
+                        hoist_expr(init_expr, Some(&mut sink), ret_is_str, cur, cx, kinds, tys, taken, next);
                     }
                 }
             }
@@ -5846,7 +6147,7 @@ fn hoist_stmts(
                             init: Some(orig),
                         });
                     } else {
-                        hoist_expr(e, Some(&mut sink), ret_is_str, cur, cx, kinds, taken, next);
+                        hoist_expr(e, Some(&mut sink), ret_is_str, cur, cx, kinds, tys, taken, next);
                     }
                 }
             }
@@ -5859,7 +6160,7 @@ fn hoist_stmts(
                 if let Expr::BuiltinPrint { name, args } = e {
                     if name.as_str() == "print" {
                         for a in args.iter_mut() {
-                            hoist_expr(a, Some(&mut sink), ret_is_str, cur, cx, kinds, taken, next);
+                            hoist_expr(a, Some(&mut sink), ret_is_str, cur, cx, kinds, tys, taken, next);
                         }
                         let tname = fresh_view_temp(taken, next);
                         let fmt_args = std::mem::take(args);
@@ -5876,11 +6177,79 @@ fn hoist_stmts(
                             name: "print_str".to_string(),
                             args: vec![Expr::Path(tname)],
                         };
+                    } else if matches!(name.as_str(), "write" | "writeln") && args.len() >= 2 {
+                        // Batch output (muse 49623): statement
+                        // `write!(out, fmt, args)` / `writeln!(..)`
+                        // desugars to the internal `write_str!` /
+                        // `writeln_str!` of (writer, value), where
+                        // value is either the direct string
+                        // argument of a plain `"{}"` (a proven
+                        // string local/literal: appended by view,
+                        // no format! copy -- the sagrep hot path)
+                        // or a temp-bound format! of the rest
+                        // (the print! shape above). Arity/shape
+                        // errors are left for lowering to reject.
+                        for a in args.iter_mut() {
+                            hoist_expr(a, Some(&mut sink), ret_is_str, cur, cx, kinds, tys, taken, next);
+                        }
+                        if let Some(pieces) =
+                            bufwriter_pieces(name.as_str(), args, kinds, tys, cur, cx)
+                        {
+                            let writer = args[0].clone();
+                            sink.extend(pieces);
+                            *e = Expr::BuiltinPrint {
+                                name: "write_str".to_string(),
+                                args: vec![writer, Expr::Str(String::new())],
+                            };
+                        } else {
+                        let internal = if name.as_str() == "write" {
+                            "write_str"
+                        } else {
+                            "writeln_str"
+                        };
+                        let direct = args.len() == 3
+                            && matches!(&args[1], Expr::Str(f) if f == "{}")
+                            && matches!(&args[2], Expr::Path(_) | Expr::Str(_))
+                            && expr_str_kind(&args[2], kinds, cur, cx).is_some();
+                        if direct {
+                            let mut old = std::mem::take(args);
+                            let value = old.remove(2);
+                            let writer = old.remove(0);
+                            *e = Expr::BuiltinPrint {
+                                name: internal.to_string(),
+                                args: vec![writer, value],
+                            };
+                        } else {
+                            let tname = fresh_view_temp(taken, next);
+                            let mut old = std::mem::take(args);
+                            let writer = old.remove(0);
+                            sink.push(Stmt::Let {
+                                name: tname.clone(),
+                                mutable: false,
+                                ty: None,
+                                init: Some(Expr::BuiltinPrint {
+                                    name: "format".to_string(),
+                                    args: old,
+                                }),
+                            });
+                            *e = Expr::BuiltinPrint {
+                                name: internal.to_string(),
+                                args: vec![writer, Expr::Path(tname)],
+                            };
+                        }
+                        }
+                    } else if name.as_str() == "writeln" && args.len() == 1 {
+                        // `writeln!(out)` writes just the newline.
+                        let writer = args.remove(0);
+                        *e = Expr::BuiltinPrint {
+                            name: "writeln_str".to_string(),
+                            args: vec![writer, Expr::Str(String::new())],
+                        };
                     } else {
-                        hoist_expr(e, Some(&mut sink), ret_is_str, cur, cx, kinds, taken, next);
+                        hoist_expr(e, Some(&mut sink), ret_is_str, cur, cx, kinds, tys, taken, next);
                     }
                 } else {
-                    hoist_expr(e, Some(&mut sink), ret_is_str, cur, cx, kinds, taken, next);
+                    hoist_expr(e, Some(&mut sink), ret_is_str, cur, cx, kinds, tys, taken, next);
                 }
             }
             Stmt::Assign { target, value } => {
@@ -5903,18 +6272,18 @@ fn hoist_stmts(
                     }
                 }
                 if !hoisted {
-                    hoist_expr(value, Some(&mut sink), ret_is_str, cur, cx, kinds, taken, next);
+                    hoist_expr(value, Some(&mut sink), ret_is_str, cur, cx, kinds, tys, taken, next);
                 }
                 match target {
                     AssignTarget::Field { recv, .. } => {
-                        hoist_expr(recv, Some(&mut sink), ret_is_str, cur, cx, kinds, taken, next)
+                        hoist_expr(recv, Some(&mut sink), ret_is_str, cur, cx, kinds, tys, taken, next)
                     }
                     AssignTarget::Index { recv, idx } => {
-                        hoist_expr(recv, Some(&mut sink), ret_is_str, cur, cx, kinds, taken, next);
-                        hoist_expr(idx, Some(&mut sink), ret_is_str, cur, cx, kinds, taken, next);
+                        hoist_expr(recv, Some(&mut sink), ret_is_str, cur, cx, kinds, tys, taken, next);
+                        hoist_expr(idx, Some(&mut sink), ret_is_str, cur, cx, kinds, tys, taken, next);
                     }
                     AssignTarget::Deref(x) => {
-                        hoist_expr(x, Some(&mut sink), ret_is_str, cur, cx, kinds, taken, next)
+                        hoist_expr(x, Some(&mut sink), ret_is_str, cur, cx, kinds, tys, taken, next)
                     }
                     _ => {}
                 }
@@ -5935,14 +6304,15 @@ fn hoist_expr(
     cur: &[String],
     cx: &Cx,
     kinds: &HashMap<String, StrKind>,
+    tys: &HashMap<String, String>,
     taken: &mut HashSet<String>,
     next: &mut usize,
 ) {
     match e {
         Expr::Call { func, args, .. } => {
-            hoist_expr(func, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next);
+            hoist_expr(func, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, tys, taken, next);
             for a in args.iter_mut() {
-                hoist_expr(a, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next);
+                hoist_expr(a, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, tys, taken, next);
             }
             if let Some(sink) = sink {
                 if let Expr::Path(p) = func.as_ref() {
@@ -6050,66 +6420,66 @@ fn hoist_expr(
             }
         }
         Expr::MethodCall { recv, args, .. } => {
-            hoist_expr(recv, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next);
+            hoist_expr(recv, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, tys, taken, next);
             for a in args.iter_mut() {
-                hoist_expr(a, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next);
+                hoist_expr(a, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, tys, taken, next);
             }
         }
         Expr::Binary(_, l, r) | Expr::Range(l, r) => {
-            hoist_expr(l, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next);
-            hoist_expr(r, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next);
+            hoist_expr(l, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, tys, taken, next);
+            hoist_expr(r, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, tys, taken, next);
         }
         Expr::Unary(_, x)
         | Expr::Deref(x)
         | Expr::Ref { inner: x, .. }
         | Expr::Field { recv: x, .. }
         | Expr::Cast(x, _)
-        | Expr::Try(x) => hoist_expr(x, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next),
+        | Expr::Try(x) => hoist_expr(x, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, tys, taken, next),
         Expr::Index { recv, idx } => {
-            hoist_expr(recv, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next);
-            hoist_expr(idx, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next);
+            hoist_expr(recv, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, tys, taken, next);
+            hoist_expr(idx, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, tys, taken, next);
         }
         Expr::Block(stmts) => {
             // The sink of the enclosing statement does not reach into a
             // block value (rejected at lowering anyway); the block's own
             // statements hoist locally.
             let _ = sink;
-            hoist_stmts(stmts, cur, cx, kinds, ret_is_str, taken, next);
+            hoist_stmts(stmts, cur, cx, kinds, tys, ret_is_str, taken, next);
         }
         Expr::If { cond, then, els } => {
-            hoist_expr(cond, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next);
-            hoist_stmts(then, cur, cx, kinds, ret_is_str, taken, next);
+            hoist_expr(cond, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, tys, taken, next);
+            hoist_stmts(then, cur, cx, kinds, tys, ret_is_str, taken, next);
             if let Some(e) = els.as_mut() {
                 if let Expr::Block(stmts) = e.as_mut() {
-                    hoist_stmts(stmts, cur, cx, kinds, ret_is_str, taken, next);
+                    hoist_stmts(stmts, cur, cx, kinds, tys, ret_is_str, taken, next);
                 } else {
                     // `else if`: its condition is conditional, so it
                     // hoists into no sink (a coercion needed there is
                     // rejected loudly at lowering); its branches still
                     // hoist locally via the recursion.
-                    hoist_expr(e, None, ret_is_str, cur, cx, kinds, taken, next);
+                    hoist_expr(e, None, ret_is_str, cur, cx, kinds, tys, taken, next);
                 }
             }
         }
         Expr::While { cond, body } => {
             // Per-iteration condition: hoists into no sink.
-            hoist_expr(cond, None, ret_is_str, cur, cx, kinds, taken, next);
-            hoist_stmts(body, cur, cx, kinds, ret_is_str, taken, next);
+            hoist_expr(cond, None, ret_is_str, cur, cx, kinds, tys, taken, next);
+            hoist_stmts(body, cur, cx, kinds, tys, ret_is_str, taken, next);
         }
         Expr::For { iter, body, .. } => {
-            hoist_expr(iter, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next);
-            hoist_stmts(body, cur, cx, kinds, ret_is_str, taken, next);
+            hoist_expr(iter, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, tys, taken, next);
+            hoist_stmts(body, cur, cx, kinds, tys, ret_is_str, taken, next);
         }
         Expr::Loop(stmts) => {
-            hoist_stmts(stmts, cur, cx, kinds, ret_is_str, taken, next);
+            hoist_stmts(stmts, cur, cx, kinds, tys, ret_is_str, taken, next);
         }
         Expr::Match { scrutinee, arms } => {
-            hoist_expr(scrutinee, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next);
+            hoist_expr(scrutinee, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, tys, taken, next);
             for arm in arms.iter_mut() {
-                hoist_stmts(&mut arm.stmts, cur, cx, kinds, ret_is_str, taken, next);
+                hoist_stmts(&mut arm.stmts, cur, cx, kinds, tys, ret_is_str, taken, next);
                 if let Some(t) = arm.tail.as_mut() {
                     let mut tail_sink: Vec<Stmt> = Vec::new();
-                    hoist_expr(t, Some(&mut tail_sink), ret_is_str, cur, cx, kinds, taken, next);
+                    hoist_expr(t, Some(&mut tail_sink), ret_is_str, cur, cx, kinds, tys, taken, next);
                     arm.stmts.append(&mut tail_sink);
                 }
             }
@@ -6128,7 +6498,7 @@ fn hoist_expr(
                     _ => None,
                 });
             for (fname2, fexpr) in fields.iter_mut() {
-                hoist_expr(&mut *fexpr, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next);
+                hoist_expr(&mut *fexpr, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, tys, taken, next);
                 let is_str_slot = field_tys
                     .as_ref()
                     .and_then(|tys| tys.iter().find(|(n, _)| n.as_str() == fname2.as_str()))
@@ -6152,12 +6522,12 @@ fn hoist_expr(
         }
         Expr::BuiltinPrint { args, .. } => {
             for a in args.iter_mut() {
-                hoist_expr(a, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next);
+                hoist_expr(a, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, tys, taken, next);
             }
         }
         Expr::Tuple(es) | Expr::Array(es) => {
             for x in es.iter_mut() {
-                hoist_expr(x, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next);
+                hoist_expr(x, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, tys, taken, next);
             }
         }
         _ => {}
@@ -13679,7 +14049,12 @@ fn lower_stmt(
 ) -> RsaResult<String> {
     let pad = "    ".repeat(ind);
     match stmt {
-        Stmt::Let { name, ty, init, .. } => {
+        Stmt::Let {
+            name,
+            mutable,
+            ty,
+            init,
+        } => {
             let init = init.as_ref().ok_or_else(|| {
                 RsaError::lower(format!(
                     "in fn '{fname}': `let {name}` without initializer is not in the M1 preview slice"
@@ -13730,6 +14105,40 @@ fn lower_stmt(
                     ));
                 }
             }
+            // Batch output (muse 49623): a BufWriter binding
+            // desugars to its two synthetic bindings (pre-sized
+            // buffer + position, see BUFWRITER_HELPER); no
+            // binding for the writer name itself is emitted.
+            // Only the exact stdout construction lowers; any
+            // other BufWriter form is a loud rejection. The
+            // binding must be `let mut` (write!/writeln!/.flush()
+            // take &mut in native Rust) and unannotated (the
+            // subset has no BufWriter<Stdout> type to name in v1,
+            // the split-iterator rule).
+            if let Expr::Call { func, .. } = init {
+                if matches!(func.as_ref(), Expr::Path(p) if p.starts_with("std::io::BufWriter::")) {
+                    if !is_bufwriter_init(init) {
+                        return Err(RsaError::lower(format!(
+                            "in fn '{fname}': only `std::io::BufWriter::new(std::io::stdout())` lowers in v1 (batch output, muse 49623; with_capacity and non-stdout sinks have no lowering yet)"
+                        )));
+                    }
+                    if ty.is_some() {
+                        return Err(RsaError::lower(format!(
+                            "in fn '{fname}': `let {name}: <type> = std::io::BufWriter::new(..)` has no writer type to name in v1: write it without an annotation (`let mut {name} = std::io::BufWriter::new(std::io::stdout())`)"
+                        )));
+                    }
+                    if !mutable {
+                        return Err(RsaError::lower(format!(
+                            "in fn '{fname}': BufWriter binding `{name}` must be `let mut {name}` (write!/writeln!/.flush() take &mut)"
+                        )));
+                    }
+                    let buf = bufwriter_buf_name(name);
+                    let pos = bufwriter_pos_name(name);
+                    return Ok(format!(
+                        "{pad}let {buf}: Vec<u8> = rsa_buf_new();\n{pad}let {pos}: i64 = 0;\n"
+                    ));
+                }
+            }
             let mut s = format!("{pad}let {name}");
             if let Some(t) = ty {
                 s.push_str(": ");
@@ -13759,6 +14168,11 @@ fn lower_stmt(
             // would strand them. Re-create the iterator with a fresh
             // `let` instead.
             if let AssignTarget::Path(n) = target {
+                if is_bufwriter(n, locals) {
+                    return Err(RsaError::lower(format!(
+                        "in fn '{fname}': cannot reassign BufWriter `{n}` in v1: create a new writer with a fresh `let mut` instead (batch output, muse 49623)"
+                    )));
+                }
                 if is_split_iter(n, locals) {
                     return Err(RsaError::lower(format!(
                         "in fn '{fname}': cannot reassign split iterator `{n}` in v1: create a new iterator with a fresh `let` instead (see D-IMPL-4-G3)"
@@ -13826,7 +14240,7 @@ fn lower_stmt(
         // synthetic bindings) — emit nothing for it. A real borrow
         // still releases verbatim.
         Stmt::Release(name) => {
-            if is_split_iter(name, locals) {
+            if is_split_iter(name, locals) || is_bufwriter(name, locals) {
                 Ok(String::new())
             } else {
                 Ok(format!("{pad}!{name};\n"))
@@ -13913,6 +14327,101 @@ fn lower_expr_stmt(
                 "{pad}{};\n",
                 lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
             ))
+        }
+        // Batch output (muse 49623): the hoist pass rewrites
+        // statement `write!(out, ..)` / `writeln!(out, ..)` into
+        // the internal `write_str!` / `writeln_str!` of (writer,
+        // value); it lowers to one rsa_buf_write append of the
+        // value's Str view (plus the newline append for
+        // writeln_str). A write!/writeln! that reaches here
+        // unrewritten has a bad shape (no writer/format) and is
+        // rejected with the supported form named.
+        Expr::BuiltinPrint { name, args }
+            if matches!(
+                name.as_str(),
+                "write" | "writeln" | "write_str" | "writeln_str" | "write_int" | "write_uint"
+            ) =>
+        {
+            if matches!(name.as_str(), "write" | "writeln") {
+                return Err(RsaError::lower(format!(
+                    "in fn '{fname}': `{name}!` takes a BufWriter and a format string (`{name}!(out, \"{{}}\", x)`; batch output, muse 49623)"
+                )));
+            }
+            if args.len() != 2 {
+                return Err(RsaError::lower(format!(
+                    "in fn '{fname}': internal `{name}!` takes exactly two arguments"
+                )));
+            }
+            let writer = match &args[0] {
+                Expr::Path(p) if is_bufwriter(p, locals) => p.clone(),
+                Expr::Path(p) => {
+                    return Err(RsaError::lower(format!(
+                        "in fn '{fname}': `{}` receiver `{p}` is not a BufWriter binding (bind `let mut {p} = std::io::BufWriter::new(std::io::stdout());` first; batch output, muse 49623)",
+                        if name == "write_str" { "write!" } else { "writeln!" }
+                    )));
+                }
+                _ => {
+                    return Err(RsaError::lower(format!(
+                        "in fn '{fname}': `{}` receiver must be a BufWriter local binding in v1 (batch output, muse 49623)",
+                        if name == "write_str" { "write!" } else { "writeln!" }
+                    )));
+                }
+            };
+            let buf = bufwriter_buf_name(&writer);
+            let pos = bufwriter_pos_name(&writer);
+            if name == "write_int" || name == "write_uint" {
+                let cast = if name == "write_int" { "i64" } else { "u64" };
+                let helper = if name == "write_int" {
+                    "rsa_buf_write_i64"
+                } else {
+                    "rsa_buf_write_u64"
+                };
+                let v = lower_expr(&args[1], in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
+                return Ok(format!(
+                    "{pad}{helper}(&{buf}, &{pos}, ({v}) as {cast});\n"
+                ));
+            }
+            let kind = match expr_str_kind(&args[1], local_strs, cur, cx) {
+                Some(k) => k,
+                None => {
+                    return Err(RsaError::lower(format!(
+                        "in fn '{fname}': internal `{name}!` value has no proven string type"
+                    )));
+                }
+            };
+            let view = str_view_expr(
+                &args[1], kind, "write!/writeln!", in_main, fname, ret_ty, cur, locals,
+                local_strs, cx,
+            )?;
+            let mut s = format!("{pad}rsa_buf_write(&{buf}, &{pos}, {view});\n");
+            if name == "writeln_str" {
+                s.push_str(&format!(
+                    "{pad}rsa_buf_write(&{buf}, &{pos}, Str {{ ptr: STR_PTR(\"\\n\") as u64, len: STR_LEN(\"\\n\") }});\n"
+                ));
+            }
+            Ok(s)
+        }
+        // Batch output (muse 49623): `out.flush()` as a statement
+        // lowers to rsa_buf_flush of the synthetic bindings.
+        Expr::MethodCall { recv, name, args } if name == "flush" => {
+            if !args.is_empty() {
+                return Err(RsaError::lower(format!(
+                    "in fn '{fname}': '.flush()' takes no arguments"
+                )));
+            }
+            match recv.as_ref() {
+                Expr::Path(p) if is_bufwriter(p, locals) => Ok(format!(
+                    "{pad}rsa_buf_flush(&{}, &{});\n",
+                    bufwriter_buf_name(p),
+                    bufwriter_pos_name(p)
+                )),
+                Expr::Path(p) => Err(RsaError::lower(format!(
+                    "in fn '{fname}': '.flush()' receiver `{p}` is not a BufWriter binding (batch output, muse 49623)"
+                ))),
+                _ => Err(RsaError::lower(format!(
+                    "in fn '{fname}': '.flush()' receiver must be a BufWriter local binding in v1 (batch output, muse 49623)"
+                ))),
+            }
         }
         // D-IMPL-3 (muse 42420): `s.push_str(x)` is a statement
         // (it returns `()`); it lowers to an assignment, so it is
@@ -14344,6 +14853,14 @@ fn lower_expr(
                     "in fn '{fname}': split iterator `{p}` has no value form in v1: only `{p}.next()` lowers (a bare iterator cannot be rebound, borrowed, or passed as an argument - see D-IMPL-4-G3)"
                 )));
             }
+            // Batch output (muse 49623): a BufWriter has no value
+            // form in v1 -- only write!/writeln!/.flush() on the
+            // local binding lower (handled as statements).
+            if is_bufwriter(p, locals) {
+                return Err(RsaError::lower(format!(
+                    "in fn '{fname}': BufWriter `{p}` has no value form in v1: only `write!({p}, ..)`, `writeln!({p}, ..)` and `{p}.flush()` lower (a writer cannot be rebound, borrowed, passed as an argument, or returned yet - batch output, muse 49623)"
+                )));
+            }
             // Bare name: a local bound in this fn wins (verbatim);
             // otherwise it must be an in-crate item (or an alias).
             if locals.contains(p) {
@@ -14366,6 +14883,12 @@ fn lower_expr(
             ))),
             Expr::Path(p) if p == "std::io::stdin" => Err(RsaError::lower(format!(
                 "in fn '{fname}': std::io::stdin() has no value form in v1; use std::io::read_to_string(std::io::stdin())"
+            ))),
+            Expr::Path(p) if p.starts_with("std::io::BufWriter::") => Err(RsaError::lower(format!(
+                "in fn '{fname}': `{p}(..)` only lowers as a `let mut` binding initializer (`let mut out = std::io::BufWriter::new(std::io::stdout());`; batch output, muse 49623)"
+            ))),
+            Expr::Path(p) if p == "std::io::stdout" => Err(RsaError::lower(format!(
+                "in fn '{fname}': std::io::stdout() has no value form in v1; use std::io::BufWriter::new(std::io::stdout()) (batch output, muse 49623)"
             ))),
             Expr::Path(p) if p == "None" => {
                 if args.is_empty() {
@@ -15032,6 +15555,19 @@ fn lower_expr(
             if name == "push_str" {
                 return Err(RsaError::lower(format!(
                     "in fn '{fname}': `.push_str()` returns `()`; use it as a statement, not a value"
+                )));
+            }
+            // Batch output (muse 49623): `.flush()` is statement
+            // only in v1; `.write_all(..)` has no lowering yet
+            // (write!/writeln! are the batch-output forms).
+            if name == "flush" {
+                return Err(RsaError::lower(format!(
+                    "in fn '{fname}': `.flush()` is only supported as a statement in v1 (batch output, muse 49623)"
+                )));
+            }
+            if name == "write_all" {
+                return Err(RsaError::lower(format!(
+                    "in fn '{fname}': `.write_all()` has no lowering in v1; use `write!`/`writeln!` into a BufWriter (batch output, muse 49623)"
                 )));
             }
             // Cluster 8 (muse 44846): `.len()` on a proven string
@@ -15803,6 +16339,11 @@ fn lower_builtin_print(
         "print" => Err(RsaError::lower(format!(
             "in fn '{fname}': `print!` is only supported as a statement in v1 (a `print!` in value position has no verified SLA form); use println!"
         ))),
+        "write" | "writeln" | "write_str" | "writeln_str" | "write_int" | "write_uint" => {
+            Err(RsaError::lower(format!(
+                "in fn '{fname}': `write!`/`writeln!` are only supported as statements in v1 (batch output, muse 49623)"
+            )))
+        }
         "eprintln" => Err(RsaError::lower(format!(
             "in fn '{fname}': `eprintln!` has no verified SLA form in v1; use println!"
         ))),
@@ -15894,6 +16435,87 @@ mod tests {
         assert!(sla.contains("println(\"{}\", format(\"hi\"));"), "{sla}");
         assert!(sla.contains("return 0;"), "{sla}");
         assert!(sla.contains("@import \"sa_std/io/print.sai\""), "{sla}");
+    }
+
+    // Batch output (muse 49623): BufWriter + write!/writeln!/.flush()
+    // lower to the rsa_buf_* helpers over synthetic bindings; a plain
+    // "{}" string argument appends by view, other shapes format first.
+    #[test]
+    fn emits_bufwriter_writeln_and_flush() {
+        let sla = emit(
+            "use std::io::Write; fn main() -> i32 { let mut out = std::io::BufWriter::new(std::io::stdout()); writeln!(out, \"hi\"); out.flush(); return 0; }",
+        );
+        assert!(sla.contains("fn rsa_buf_write(buf: &Vec<u8>, pos: &i64, s: Str)"), "{sla}");
+        assert!(sla.contains("let __bw_out_buf: Vec<u8> = rsa_buf_new();"), "{sla}");
+        assert!(sla.contains("let __bw_out_pos: i64 = 0;"), "{sla}");
+        assert!(sla.contains("rsa_buf_flush(&__bw_out_buf, &__bw_out_pos);"), "{sla}");
+        assert!(sla.contains("@import \"sa_std/io/io.sai\""), "{sla}");
+    }
+
+    #[test]
+    fn emits_bufwriter_plain_str_arg_by_view() {
+        let sla = emit(
+            "use std::io::Write; fn main() -> i32 { let mut out = std::io::BufWriter::new(std::io::stdout()); let s: String = format!(\"x\"); writeln!(out, \"{}\", s); out.flush(); return 0; }",
+        );
+        // Direct view append of the Str local, no format! copy of it.
+        assert!(
+            sla.contains("rsa_buf_write(&__bw_out_buf, &__bw_out_pos, s);"),
+            "{sla}"
+        );
+    }
+
+    #[test]
+    fn emits_bufwriter_format_route_for_int_arg() {
+        // Plain {} holes append piece by piece: the integer renders
+        // straight into the buffer, no format! temp (muse 49623).
+        let sla = emit(
+            "use std::io::Write; fn main() -> i32 { let mut out = std::io::BufWriter::new(std::io::stdout()); writeln!(out, \"n={}\", 42); out.flush(); return 0; }",
+        );
+        assert!(
+            sla.contains("rsa_buf_write_i64(&__bw_out_buf, &__bw_out_pos, (42) as i64);"),
+            "{sla}"
+        );
+        assert!(!sla.contains("format(\"n={}\""), "{sla}");
+    }
+
+    #[test]
+    fn rejects_bufwriter_non_mut_and_with_capacity() {
+        let e = emit_sla(
+            &parse_source(
+                "use std::io::Write; fn main() -> i32 { let out = std::io::BufWriter::new(std::io::stdout()); return 0; }",
+            )
+            .unwrap(),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("must be `let mut out`"), "{e}");
+        let e = emit_sla(
+            &parse_source(
+                "use std::io::Write; fn main() -> i32 { let mut out = std::io::BufWriter::with_capacity(1024, std::io::stdout()); return 0; }",
+            )
+            .unwrap(),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("only `std::io::BufWriter::new"), "{e}");
+    }
+
+    #[test]
+    fn rejects_writeln_non_writer_and_writer_value() {
+        let e = emit_sla(
+            &parse_source(
+                "use std::io::Write; fn main() -> i32 { let mut s = format!(\"x\"); writeln!(s, \"hi\"); return 0; }",
+            )
+            .unwrap(),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("is not a BufWriter binding"), "{e}");
+        let e = emit_sla(
+            &parse_source(
+                "use std::io::Write; fn main() -> i32 { let mut out = std::io::BufWriter::new(std::io::stdout()); println!(\"{}\", out); return 0; }",
+            )
+            .unwrap(),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("has no value form in v1"), "{e}");
     }
 
     // Cluster 6 slice 1 (muse 44477/44585): println!/format! desugar —

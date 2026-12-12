@@ -113,3 +113,12 @@ refreshed: 2026-12-12 13:05:26 CST on 25027, source dir /media/vdb/ruili/sagrep-
 - RESULT-49482.md added: 129 lines, md5 3d995c68a497e75cd6005bb70fe804ce (prefix/hidden fix record + formal eight-grid re-run)
 - current readings per RESULT-49482.md: GNU grep -F MATCH 15/15 + recursive 9/9 + -i 13/15 (2 registered DIFF) + prefix 14/14; rg --files 9/9 (sorted sets); eight-grid 7/8 within 30s single-run timeout (-i 100MB timeout), ratios vs rg 15.62x-347.83x, not faster than rg
 - excluded as before: corpora, binaries, *.o, caches
+
+## refresh5 (muse 49557)
+refreshed: 2026-12-12 13:48:37 CST on 25027, source dir /media/vdb/ruili/sagrep-rsa
+- sagrep.rsa unchanged: 863 lines, md5 8dd3c8dc3d944120662a467126fe8085
+- sagrep.sla replaced with emitted SLA from rust2asm-perf-49557 f33845d36864d29ea7e9a96163d5a538df3be4a1 (byte-scan rsa_str_index_of helper for contains/split): 934 lines, md5 5d0f902a541aae5389ef4d1ae62270a3
+- RESULT-49557.md added: 153 lines, md5 9b3af370ee9e83664ac1ef074bd219a7 (perf root-cause record: no quadratic term, linear large constant from sa_string_index_of extern; frontend byte-scan helper fix)
+- driver branch on sarust remote: rust2asm-perf-49557 f33845d36864d29ea7e9a96163d5a538df3be4a1 (ls-remote verified); lib 538/538
+- current readings per RESULT-49557.md: match15 15/15 + recursive 9/9 + -i 13/15 (2 registered DIFF) + prefix 14/14 + --files 9/9; -i 100MB output 9.605s within 30s (rg 0.375s, 25.6x), plain 100MB -c 3.029s, plain output 8.356s; still slower than rg
+- excluded as before: corpora, binaries, *.o, caches

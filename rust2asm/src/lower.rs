@@ -958,6 +958,68 @@ const SPLIT_HELPER_EMPTY: &str = r#"fn rsa_str_split_collect_empty(s: Str) -> Ve
 }
 "#;
 
+/// Terminator `.split_terminator()` collect helpers (muse 49926):
+/// the same three arms as the split helpers, but the scan loop
+/// runs while `start < s.len`, so a trailing separator yields no
+/// final empty part and an empty receiver yields no parts --
+/// native Rust `split_terminator` semantics. The empty-separator
+/// arm keeps the leading empty part and drops the trailing one
+/// (`"ab".split_terminator("") == ["", "a", "b"]`,
+/// `"".split_terminator("") == [""]`).
+const SPLIT_TERMINATOR_HELPER: &str = r#"fn rsa_str_split_terminator_collect(s: Str, sep: Str) -> Vec<Str> {
+    let parts: Vec<Str> = Vec::new();
+    if sep.len == 0 {
+        parts.push(s);
+        return parts;
+    };
+    let start: u64 = 0;
+    while start < s.len {
+        let idx = rsa_str_index_of(s, sep, start);
+        if idx < 0 {
+            parts.push(str_slice(s, start, s.len));
+            return parts;
+        };
+        parts.push(str_slice(s, start, idx as u64));
+        start = idx as u64 + sep.len;
+    }
+    return parts;
+}
+"#;
+
+const SPLIT_TERMINATOR_HELPER_MULTI: &str = r#"fn rsa_str_split_terminator_collect_multi(s: Str, sep: Str) -> Vec<Str> {
+    let parts: Vec<Str> = Vec::new();
+    if sep.len == 0 {
+        parts.push(s);
+        return parts;
+    };
+    let start: u64 = 0;
+    while start < s.len {
+        let idx = rsa_str_index_of(s, sep, start);
+        if idx < 0 {
+            parts.push(str_slice(s, start, s.len));
+            return parts;
+        };
+        parts.push(str_slice(s, start, idx as u64));
+        start = idx as u64 + sep.len;
+    }
+    return parts;
+}
+"#;
+
+const SPLIT_TERMINATOR_HELPER_EMPTY: &str = r#"fn rsa_str_split_terminator_collect_empty(s: Str) -> Vec<Str> {
+    let parts: Vec<Str> = Vec::new();
+    let empty = Str { ptr: STR_PTR("") as u64, len: STR_LEN("") };
+    parts.push(empty);
+    let idx: u64 = 0;
+    while idx < str_len(s) {
+        let st = str_rune_step(s, idx);
+        parts.push(str_from_rune(st.r));
+        idx = idx + st.w;
+    }
+    return parts;
+}
+"#;
+
 /// Lower a parsed single `.rsa` file to `.sla` source text (no module
 /// tree, no packages — the driver entry point below is the one the CLI
 /// uses; this stays for tests and for single-file inputs).
@@ -1440,6 +1502,24 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
         // D-IMPL-4-G2 (muse 43115): an empty literal separator
         // lowers to the per-rune helper (see SPLIT_HELPER_EMPTY).
         out.push_str(SPLIT_HELPER_EMPTY);
+        out.push('\n');
+    }
+    if cx.uses_split_terminator {
+        // muse 49926: `.split_terminator()` single-rune arm (see
+        // `SPLIT_TERMINATOR_HELPER`).
+        out.push_str(SPLIT_TERMINATOR_HELPER);
+        out.push('\n');
+    }
+    if cx.uses_split_terminator_multi {
+        // muse 49926: `.split_terminator()` multi-rune arm (see
+        // `SPLIT_TERMINATOR_HELPER_MULTI`).
+        out.push_str(SPLIT_TERMINATOR_HELPER_MULTI);
+        out.push('\n');
+    }
+    if cx.uses_split_terminator_empty {
+        // muse 49926: `.split_terminator()` empty arm (see
+        // `SPLIT_TERMINATOR_HELPER_EMPTY`).
+        out.push_str(SPLIT_TERMINATOR_HELPER_EMPTY);
         out.push('\n');
     }
     if cx.uses_fmt_int || cx.uses_fmt_pad_string || cx.uses_fmt_debug_string {
@@ -2754,6 +2834,13 @@ pub(crate) struct Cx {
     /// names in one SLA scope. Interior mutability because lowering
     /// takes `&Cx` everywhere.
     split_loop_seq: std::cell::Cell<usize>,
+    /// Fused split+contains contexts (muse 49926): one entry per
+    /// enclosing `for part in s.split_terminator(sep)` loop whose
+    /// body tests a fusable `part.contains(needle)`; the contains
+    /// lowering consults the stack (innermost first) and emits
+    /// the precomputed hit test instead of the helper call.
+    /// Interior mutability like `split_loop_seq`.
+    fused_split: std::cell::RefCell<Vec<FusedSplitCtx>>,
     uses_print: bool,
     uses_format: bool,
     uses_args: bool,
@@ -2822,6 +2909,19 @@ pub(crate) struct Cx {
     /// `rsa_str_split_collect_empty` must be emitted (see
     /// `SPLIT_HELPER_EMPTY`).
     uses_split_empty: bool,
+    /// Set when a `.split_terminator()` with a single-rune
+    /// separator is used (muse 49926): the terminator collect
+    /// helper `rsa_str_split_terminator_collect` must be emitted
+    /// (see `SPLIT_TERMINATOR_HELPER`).
+    uses_split_terminator: bool,
+    /// Set when a `.split_terminator()` with a multi-rune literal
+    /// separator is used (muse 49926): the terminator multi
+    /// helper (see `SPLIT_TERMINATOR_HELPER_MULTI`).
+    uses_split_terminator_multi: bool,
+    /// Set when a `.split_terminator()` with an empty literal
+    /// separator is used (muse 49926): the terminator per-rune
+    /// helper (see `SPLIT_TERMINATOR_HELPER_EMPTY`).
+    uses_split_terminator_empty: bool,
     /// Cluster 6 (muse 44477/44585): a radix (`{:x}`/`{:X}`/`{:b}`/
     /// `{:o}`) or a width on an integer lowers to `rsa_fmt_int_base`
     /// (see `FMT_INT_BASE_HELPER`).
@@ -2919,6 +3019,7 @@ impl Cx {
     fn build(krate: &Crate) -> RsaResult<Cx> {
         let mut cx = Cx {
             split_loop_seq: std::cell::Cell::new(0),
+            fused_split: std::cell::RefCell::new(Vec::new()),
             uses_print: false,
             uses_format: false,
             uses_args: false,
@@ -2940,6 +3041,9 @@ impl Cx {
             uses_split: false,
             uses_split_multi: false,
             uses_split_empty: false,
+            uses_split_terminator: false,
+            uses_split_terminator_multi: false,
+            uses_split_terminator_empty: false,
             uses_fmt_int: false,
             uses_fmt_pad_string: false,
             uses_fmt_debug_string: false,
@@ -4627,20 +4731,35 @@ impl Cx {
                 // separator takes the `index_of` helper instead, which
                 // needs the wrap/string.sla import
                 // (`sla_string_index_of`) on top.
-                if name == "split" {
+                if name == "split" || name == "split_terminator" {
                     self.uses_str = true;
                     self.uses_str_view = true;
                     self.uses_format = true;
                     self.uses_print = true;
                     self.uses_vec = true;
+                    // muse 49926: `.split_terminator()` shares the
+                    // split arms; only the collect helper differs.
+                    let terminator = name == "split_terminator";
                     if args.iter().any(|a| split_sep_is_empty(a)) {
-                        self.uses_split_empty = true;
+                        if terminator {
+                            self.uses_split_terminator_empty = true;
+                        } else {
+                            self.uses_split_empty = true;
+                        }
                     } else if args.iter().any(|a| split_sep_is_multi(a)) {
-                        self.uses_split_multi = true;
+                        if terminator {
+                            self.uses_split_terminator_multi = true;
+                        } else {
+                            self.uses_split_multi = true;
+                        }
                         // muse 49557: byte-scan helper, no wrap extern.
                         self.uses_index_of = true;
                     } else {
-                        self.uses_split = true;
+                        if terminator {
+                            self.uses_split_terminator = true;
+                        } else {
+                            self.uses_split = true;
+                        }
                         // muse 49557: byte-scan helper, no wrap extern.
                         self.uses_index_of = true;
                     }
@@ -5048,7 +5167,7 @@ fn collect_locals_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
                     // can tell an iterator name from any other local
                     // by the synthetic `parts` name alone.
                     if let Expr::MethodCall { name: mname, .. } = e {
-                        if mname == "split" {
+                        if mname == "split" || mname == "split_terminator" {
                             out.insert(split_iter_parts_name(name));
                             out.insert(split_iter_idx_name(name));
                         }
@@ -5752,7 +5871,7 @@ fn split_sep_byte(arg: &Expr) -> Option<u8> {
 /// p_g1_escape / p_g1_escape2); a multi-rune literal containing an
 /// escape SLA does not decode (`\'`, `\0` — SLA rejects the literal,
 /// p_g1_escape3) is a loud rejection.
-fn split_sep_view(arg: &Expr, fname: &str) -> RsaResult<(String, SplitArm)> {
+fn split_sep_view(arg: &Expr, method: &str, fname: &str) -> RsaResult<(String, SplitArm)> {
     match arg {
         Expr::Char(c) => Ok((
             format!("str_from_rune({})", char_code(c, fname)?),
@@ -5761,7 +5880,7 @@ fn split_sep_view(arg: &Expr, fname: &str) -> RsaResult<(String, SplitArm)> {
         Expr::Str(s) => {
             let Some((runes, sla_safe)) = decode_str_lit_runes(s) else {
                 return Err(RsaError::lower(format!(
-                    "in fn '{fname}': `.split()` separator has an escape this frontend cannot decode (see D-IMPL-4-F2): write it as a char literal or a plain string literal"
+                    "in fn '{fname}': `.{method}()` separator has an escape this frontend cannot decode (see D-IMPL-4-F2): write it as a char literal or a plain string literal"
                 )));
             };
             if runes.is_empty() {
@@ -5786,14 +5905,14 @@ fn split_sep_view(arg: &Expr, fname: &str) -> RsaResult<(String, SplitArm)> {
                 }
             } else if !sla_safe {
                 Err(RsaError::lower(format!(
-                    "in fn '{fname}': `.split()` multi-rune separator contains an escape the SLA layer does not decode (see D-IMPL-4-G1): write it without the escape"
+                    "in fn '{fname}': `.{method}()` multi-rune separator contains an escape the SLA layer does not decode (see D-IMPL-4-G1): write it without the escape"
                 )))
             } else {
                 Ok((str_view_of(&format!("\"{s}\"")), SplitArm::Multi))
             }
         }
         _ => Err(RsaError::lower(format!(
-            "in fn '{fname}': `.split()` takes a literal separator (a char literal like ',' or a string literal like \",\" or \"::\"): a `&str` local or computed separator is not in the D-IMPL-4-G1 slice"
+            "in fn '{fname}': `.{method}()` takes a literal separator (a char literal like ',' or a string literal like \",\" or \"::\"): a `&str` local or computed separator is not in the D-IMPL-4-G1 slice"
         ))),
     }
 }
@@ -5808,6 +5927,7 @@ fn split_sep_view(arg: &Expr, fname: &str) -> RsaResult<(String, SplitArm)> {
 fn split_call_views(
     recv: &Expr,
     args: &[Expr],
+    method: &str,
     in_main: bool,
     fname: &str,
     ret_ty: &str,
@@ -5818,22 +5938,62 @@ fn split_call_views(
 ) -> RsaResult<(String, String, SplitArm)> {
     if args.len() != 1 {
         return Err(RsaError::lower(format!(
-            "in fn '{fname}': `.split()` takes exactly one argument"
+            "in fn '{fname}': `.{method}()` takes exactly one argument"
         )));
     }
     let recv_kind = match expr_str_kind(recv, local_strs, cur, cx) {
         Some(k) => k,
         None => {
             return Err(RsaError::lower(format!(
-                "in fn '{fname}': `.split()` receiver has no proven string type (bind it from a string literal, `format!`, or an annotated `String` first)"
+                "in fn '{fname}': `.{method}()` receiver has no proven string type (bind it from a string literal, `format!`, or an annotated `String` first)"
             )));
         }
     };
     let recv_view = str_view_expr(
-        recv, recv_kind, ".split()", in_main, fname, ret_ty, cur, locals, local_strs, cx,
+        recv,
+        recv_kind,
+        &format!(".{method}()"),
+        in_main,
+        fname,
+        ret_ty,
+        cur,
+        locals,
+        local_strs,
+        cx,
     )?;
-    let (sep_view, arm) = split_sep_view(&args[0], fname)?;
+    let (sep_view, arm) = split_sep_view(&args[0], method, fname)?;
     Ok((recv_view, sep_view, arm))
+}
+
+/// The collect-helper call for one split arm (muse 49926): the
+/// terminator form swaps in the terminator helpers, whose loop
+/// drops the trailing empty part (native `split_terminator`).
+fn split_collect_call(
+    terminator: bool,
+    arm: SplitArm,
+    recv_view: &str,
+    sep_view: &str,
+) -> String {
+    match (terminator, arm) {
+        (false, SplitArm::Single) => {
+            format!("rsa_str_split_collect({recv_view}, {sep_view})")
+        }
+        (false, SplitArm::Multi) => {
+            format!("rsa_str_split_collect_multi({recv_view}, {sep_view})")
+        }
+        (false, SplitArm::Empty) => {
+            format!("rsa_str_split_collect_empty({recv_view})")
+        }
+        (true, SplitArm::Single) => {
+            format!("rsa_str_split_terminator_collect({recv_view}, {sep_view})")
+        }
+        (true, SplitArm::Multi) => {
+            format!("rsa_str_split_terminator_collect_multi({recv_view}, {sep_view})")
+        }
+        (true, SplitArm::Empty) => {
+            format!("rsa_str_split_terminator_collect_empty({recv_view})")
+        }
+    }
 }
 
 /// Synthetic binding names for a split iterator (D-IMPL-4-G3,
@@ -5905,6 +6065,217 @@ fn split_iter_next_expr(it: &str) -> String {
     let idx = split_iter_idx_name(it);
     let v = split_iter_value_name(it);
     format!("if {idx} < {parts}.len() {{ let {v} = {parts}[{idx}]; {idx} = {idx} + 1; Some({v}) }} else {{ None }}")
+}
+
+/// One fusable needle identity (muse 49926): a string literal
+/// (verbatim body, escapes included) or a `&str` local name.
+#[derive(Clone, PartialEq, Eq)]
+enum FusedNeedleKey {
+    Lit(String),
+    Path(String),
+}
+
+/// One enclosing fused split+contains loop (muse 49926): the
+/// loop variable and, per hoisted needle, the synthetic hit
+/// binding the contains site tests.
+struct FusedSplitCtx {
+    var: String,
+    needles: Vec<(FusedNeedleKey, String)>,
+}
+
+fn fused_needle_key(arg: &Expr) -> Option<FusedNeedleKey> {
+    match arg {
+        Expr::Str(s) => Some(FusedNeedleKey::Lit(s.clone())),
+        Expr::Path(n) => Some(FusedNeedleKey::Path(n.clone())),
+        _ => None,
+    }
+}
+
+/// Body pre-scan for the fused split+contains form (muse 49926):
+/// collect the distinct needles tested as `var.contains(needle)`
+/// and every name the body rebinds, assigns, or mutates. A
+/// needle survives only if it is a literal or a `&str` local the
+/// body never touches; if the loop variable or the receiver
+/// local is touched, nothing fuses (the contains sites keep the
+/// `rsa_str_contains` helper call -- same semantics, only the
+/// per-line call setup stays, the registered deviation bound).
+fn fused_scan_needles(
+    body: &[Stmt],
+    var: &str,
+    recv_name: Option<&str>,
+    local_strs: &HashMap<String, StrKind>,
+) -> Vec<FusedNeedleKey> {
+    struct Scan<'a> {
+        var: &'a str,
+        needles: Vec<FusedNeedleKey>,
+        mutated: HashSet<String>,
+    }
+    impl Scan<'_> {
+        fn stmts(&mut self, stmts: &[Stmt]) {
+            for st in stmts {
+                self.stmt(st);
+            }
+        }
+        fn stmt(&mut self, st: &Stmt) {
+            match st {
+                Stmt::Let { name, init, .. } => {
+                    self.mutated.insert(name.clone());
+                    if let Some(e) = init {
+                        self.expr(e);
+                    }
+                }
+                Stmt::Return(e) => {
+                    if let Some(e) = e {
+                        self.expr(e);
+                    }
+                }
+                Stmt::Expr(e) => self.expr(e),
+                Stmt::Assign { target, value } => {
+                    match target {
+                        AssignTarget::Path(n) => {
+                            self.mutated.insert(n.clone());
+                        }
+                        AssignTarget::Field { recv, .. } => self.expr(recv),
+                        AssignTarget::Index { recv, idx } => {
+                            self.expr(recv);
+                            self.expr(idx);
+                        }
+                        AssignTarget::Deref(x) => self.expr(x),
+                    }
+                    self.expr(value);
+                }
+                Stmt::Break | Stmt::Continue | Stmt::Release(_) => {}
+            }
+        }
+        fn expr(&mut self, e: &Expr) {
+            match e {
+                Expr::Int(_)
+                | Expr::Str(_)
+                | Expr::Char(_)
+                | Expr::Bool(_)
+                | Expr::Path(_) => {}
+                Expr::Call { func, args, .. } => {
+                    self.expr(func);
+                    for a in args {
+                        self.expr(a);
+                    }
+                }
+                Expr::MethodCall { recv, name, args } => {
+                    if name == "contains" && args.len() == 1 {
+                        if let Expr::Path(v) = recv.as_ref() {
+                            if v == self.var {
+                                if let Some(key) = fused_needle_key(&args[0]) {
+                                    if !self.needles.contains(&key) {
+                                        self.needles.push(key);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if MUTATING_METHODS.contains(&name.as_str()) {
+                        if let Expr::Path(n) = recv.as_ref() {
+                            self.mutated.insert(n.clone());
+                        }
+                    }
+                    self.expr(recv);
+                    for a in args {
+                        self.expr(a);
+                    }
+                }
+                Expr::Field { recv, .. } => self.expr(recv),
+                Expr::Index { recv, idx } => {
+                    self.expr(recv);
+                    self.expr(idx);
+                }
+                Expr::Ref { mutable, inner } => {
+                    if *mutable {
+                        if let Expr::Path(n) = inner.as_ref() {
+                            self.mutated.insert(n.clone());
+                        }
+                    }
+                    self.expr(inner);
+                }
+                Expr::Deref(x) | Expr::Unary(_, x) | Expr::Cast(x, _) | Expr::Try(x) => {
+                    self.expr(x)
+                }
+                Expr::Binary(_, a, b) | Expr::Range(a, b) => {
+                    self.expr(a);
+                    self.expr(b);
+                }
+                Expr::Block(stmts) | Expr::Loop(stmts) => self.stmts(stmts),
+                Expr::If { cond, then, els } => {
+                    self.expr(cond);
+                    self.stmts(then);
+                    if let Some(el) = els {
+                        self.expr(el);
+                    }
+                }
+                Expr::While { cond, body } => {
+                    self.expr(cond);
+                    self.stmts(body);
+                }
+                Expr::For { var, iter, body } => {
+                    self.mutated.insert(var.clone());
+                    self.expr(iter);
+                    self.stmts(body);
+                }
+                Expr::Match { scrutinee, arms } => {
+                    self.expr(scrutinee);
+                    for arm in arms {
+                        if let Pattern::Variant { bindings, .. } = &arm.pattern {
+                            for b in bindings {
+                                if b != "_" {
+                                    self.mutated.insert(b.clone());
+                                }
+                            }
+                        }
+                        self.stmts(&arm.stmts);
+                        if let Some(t) = &arm.tail {
+                            self.expr(t);
+                        }
+                    }
+                }
+                Expr::StructLit { fields, .. } => {
+                    for (_, f) in fields {
+                        self.expr(f);
+                    }
+                }
+                Expr::BuiltinPrint { args, .. } => {
+                    for a in args {
+                        self.expr(a);
+                    }
+                }
+                Expr::Tuple(es) | Expr::Array(es) => {
+                    for x in es {
+                        self.expr(x);
+                    }
+                }
+            }
+        }
+    }
+    let mut scan = Scan {
+        var,
+        needles: Vec::new(),
+        mutated: HashSet::new(),
+    };
+    scan.stmts(body);
+    if scan.mutated.contains(var) {
+        return Vec::new();
+    }
+    if let Some(rn) = recv_name {
+        if scan.mutated.contains(rn) {
+            return Vec::new();
+        }
+    }
+    scan.needles.retain(|k| match k {
+        FusedNeedleKey::Lit(_) => true,
+        FusedNeedleKey::Path(n) => {
+            n != var
+                && !scan.mutated.contains(n)
+                && matches!(local_strs.get(n), Some(StrKind::Str))
+        }
+    });
+    scan.needles
 }
 
 /// Lower `e` at a Str return site as an OWNED copy (S05 fix): a view
@@ -6278,7 +6649,7 @@ fn collect_local_strs_expr(
                 // the body; recording it here too lets the hoist
                 // pass prove `writeln!(out, "{}", part)` takes
                 // the direct-view append, no format! copy).
-                if name == "split" && args.len() == 1 {
+                if (name == "split" || name == "split_terminator") && args.len() == 1 {
                     out.insert(var.clone(), StrKind::Str);
                 }
             }
@@ -10325,7 +10696,9 @@ impl<'a> BorrowPass<'a> {
                             args: margs,
                         } = &init_e
                         {
-                            if mname == "split" && margs.len() == 1 {
+                            if (mname == "split" || mname == "split_terminator")
+                                && margs.len() == 1
+                            {
                                 let place = match recv.as_ref() {
                                     Expr::Ref { inner, .. } => effective_place(inner, live),
                                     _ => effective_place(recv, live),
@@ -14472,26 +14845,21 @@ fn lower_stmt(
             // (`let mut it` is accepted like `let it`: the synthetic
             // cursor, not `it`, is what gets assigned.)
             if let Expr::MethodCall { recv, name: mname, args } = init {
-                if mname == "split" {
+                if mname == "split" || mname == "split_terminator" {
                     if ty.is_some() {
                         return Err(RsaError::lower(format!(
-                            "in fn '{fname}': `let {name}: <type> = <recv>.split(...)` has no iterator type to name in v1: write it without an annotation (`let {name} = <recv>.split(...)`)"
+                            "in fn '{fname}': `let {name}: <type> = <recv>.{mname}(...)` has no iterator type to name in v1: write it without an annotation (`let {name} = <recv>.{mname}(...)`)"
                         )));
                     }
                     let (recv_view, sep_view, arm) = split_call_views(
-                        recv, args, in_main, fname, ret_ty, cur, locals, local_strs, cx,
+                        recv, args, mname, in_main, fname, ret_ty, cur, locals, local_strs, cx,
                     )?;
-                    let call = match arm {
-                        SplitArm::Single => {
-                            format!("rsa_str_split_collect({recv_view}, {sep_view})")
-                        }
-                        SplitArm::Multi => {
-                            format!("rsa_str_split_collect_multi({recv_view}, {sep_view})")
-                        }
-                        SplitArm::Empty => {
-                            format!("rsa_str_split_collect_empty({recv_view})")
-                        }
-                    };
+                    let call = split_collect_call(
+                        mname == "split_terminator",
+                        arm,
+                        &recv_view,
+                        &sep_view,
+                    );
                     let parts = split_iter_parts_name(name);
                     let idx = split_iter_idx_name(name);
                     return Ok(format!(
@@ -15090,7 +15458,9 @@ fn lower_for(
             s.push_str(&format!("{pad}}}\n"));
             Ok(s)
         }
-        Expr::MethodCall { recv, name, args } if name == "split" => {
+        Expr::MethodCall { recv, name, args }
+            if name == "split" || name == "split_terminator" =>
+        {
             // D-IMPL-4 (muse 42833): `for part in s.split(sep) { ... }`
             // -- the loop variable is a Str in the body, like the
             // `chars` arm. Perf (muse 49710): the single/multi-rune
@@ -15108,7 +15478,7 @@ fn lower_for(
             // value position stays on the collect helpers (see
             // `lower_expr`).
             let (recv_view, sep_view, arm) = split_call_views(
-                recv, args, in_main, fname, ret_ty, cur, locals, local_strs, cx,
+                recv, args, name, in_main, fname, ret_ty, cur, locals, local_strs, cx,
             )?;
             let mut body_strs = local_strs.clone();
             body_strs.insert(var.to_string(), StrKind::Str);
@@ -15119,6 +15489,29 @@ fn lower_for(
             } else {
                 format!("_{}", seq + 1)
             };
+            if name == "split_terminator" {
+                // muse 49926: terminator semantics plus the fused
+                // split+contains form (see the fn below).
+                return lower_for_split_terminator(
+                    var,
+                    recv,
+                    args,
+                    body,
+                    ind,
+                    in_main,
+                    ret_ty,
+                    fname,
+                    cur,
+                    locals,
+                    local_strs,
+                    &body_strs,
+                    cx,
+                    &recv_view,
+                    &sep_view,
+                    arm,
+                    &seq_suffix,
+                );
+            }
             if arm == SplitArm::Empty {
                 let mut parts = format!("__s09_{var}_parts{seq_suffix}");
                 let mut n = 2;
@@ -15274,6 +15667,358 @@ fn lower_for(
             "in fn '{fname}': `for..in` over this iterable is not in the M3 slice: iterate a Vec binding/field or a range 'a..b' (iterators and call results land later)"
         ))),
     }
+}
+
+/// Streaming `for part in s.split_terminator(sep)` lowering
+/// (muse 49926): terminator semantics -- the cursor loop runs
+/// while `start < src.len`, so a trailing separator yields no
+/// final empty part and an empty receiver yields nothing (the
+/// empty-separator arm keeps the collect-helper shape). On top
+/// of that, the fused split+contains native form: when the
+/// separator is a single-byte literal (the hoisted-memchr arm)
+/// and the body tests `part.contains(needle)` with a
+/// loop-invariant needle (see `fused_scan_needles`), the needle
+/// state (view, first byte, broadcast) is hoisted beside the
+/// memchr state and the hit is computed inline per part over
+/// the part's `[pstart, pend)` range; the contains site lowers
+/// to the precomputed hit test. The decomposition behind it
+/// (RESULT-49885): per-line helper-call setup is the scan
+/// kernel's largest term, and the fully fused inline probe
+/// reached 0.667s/100MB against 1.42-1.52 for the two-call
+/// form. Any other contains shape keeps the `rsa_str_contains`
+/// helper call -- same semantics, only the setup stays.
+#[allow(clippy::too_many_arguments)]
+fn lower_for_split_terminator(
+    var: &str,
+    recv: &Expr,
+    args: &[Expr],
+    body: &[Stmt],
+    ind: usize,
+    in_main: bool,
+    ret_ty: &str,
+    fname: &str,
+    cur: &[String],
+    locals: &HashSet<String>,
+    local_strs: &HashMap<String, StrKind>,
+    body_strs: &HashMap<String, StrKind>,
+    cx: &Cx,
+    recv_view: &str,
+    sep_view: &str,
+    arm: SplitArm,
+    seq_suffix: &str,
+) -> RsaResult<String> {
+    let pad = "    ".repeat(ind);
+    if arm == SplitArm::Empty {
+        let mut parts = format!("__s09_{var}_parts{seq_suffix}");
+        let mut n = 2;
+        while locals.contains(&parts) {
+            parts = format!("__s09_{var}_parts_{n}");
+            n += 1;
+        }
+        let mut for_locals = locals.clone();
+        for_locals.insert(parts.clone());
+        let mut s = format!(
+            "{pad}let {parts}: Vec<Str> = rsa_str_split_terminator_collect_empty({recv_view});\n"
+        );
+        s.push_str(&lower_for(
+            var,
+            &Expr::Path(parts),
+            body,
+            ind,
+            in_main,
+            ret_ty,
+            fname,
+            cur,
+            &for_locals,
+            body_strs,
+            cx,
+        )?);
+        return Ok(s);
+    }
+    let sep_byte = split_sep_byte(&args[0]);
+    let recv_name = match recv {
+        Expr::Path(n) => Some(n.as_str()),
+        Expr::Ref { inner, .. } => match inner.as_ref() {
+            Expr::Path(n) => Some(n.as_str()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let fused_needles = if sep_byte.is_some() {
+        fused_scan_needles(body, var, recv_name, local_strs)
+    } else {
+        Vec::new()
+    };
+    let mut names: Vec<String> = Vec::new();
+    let mut alloc = |suffix: &str, names: &mut Vec<String>| -> String {
+        let mut name = format!("__s09_{var}_{suffix}{seq_suffix}");
+        let mut n = 2;
+        while locals.contains(&name) || names.contains(&name) {
+            name = format!("__s09_{var}_{suffix}_{n}");
+            n += 1;
+        }
+        names.push(name.clone());
+        name
+    };
+    let src_n = alloc("src", &mut names);
+    let sep_n = alloc("sep", &mut names);
+    let start_n = alloc("start", &mut names);
+    let idx_n = alloc("idx", &mut names);
+    let view_n = alloc("view", &mut names);
+    let w_n = alloc("w", &mut names);
+    let ones_n = alloc("ones", &mut names);
+    let hi_n = alloc("hi", &mut names);
+    let bcast_n = alloc("bcast", &mut names);
+    let words_n = alloc("words", &mut names);
+    let wi_n = alloc("wi", &mut names);
+    let i_n = alloc("i", &mut names);
+    let end_n = alloc("end", &mut names);
+    let v_n = alloc("v", &mut names);
+    let m_n = alloc("m", &mut names);
+    let pstart_n = alloc("pstart", &mut names);
+    let pend_n = alloc("pend", &mut names);
+    // Per-needle synthetic names: (key, ndl, nview, nfirst,
+    // nbcast, hit, hlast, hwi, hv, hm, hii, hiend, hj, hok).
+    let mut needle_names: Vec<(FusedNeedleKey, Vec<String>)> = Vec::new();
+    for (k, key) in fused_needles.iter().enumerate() {
+        let ks = if k == 0 {
+            String::new()
+        } else {
+            format!("{}", k + 1)
+        };
+        let mut set = Vec::new();
+        for suffix in [
+            "ndl", "nview", "nfirst", "nbcast", "hit", "hlast", "hwi", "hv", "hm", "hii",
+            "hiend", "hj", "hok",
+        ] {
+            set.push(alloc(&format!("{suffix}{ks}"), &mut names));
+        }
+        needle_names.push((key.clone(), set));
+    }
+    // Bind by field copy, not by value (same UseAfterMove reason
+    // as the split arm's src binding).
+    let mut s = format!(
+        "{pad}let {src_n}: Str = Str {{ ptr: ({recv_view}).ptr, len: ({recv_view}).len }};\n"
+    );
+    s.push_str(&format!("{pad}let {sep_n}: Str = {sep_view};\n"));
+    s.push_str(&format!("{pad}let {start_n}: u64 = 0;\n"));
+    if let Some(byte) = sep_byte {
+        s.push_str(&format!(
+            "{pad}let {view_n} = __slice_view({src_n}.ptr as ptr, {src_n}.len);\n"
+        ));
+        s.push_str(&format!("{pad}let {ones_n}: u64 = 72340172838076673;\n"));
+        s.push_str(&format!("{pad}let {hi_n}: u64 = {ones_n} * 128;\n"));
+        s.push_str(&format!("{pad}let {bcast_n}: u64 = {byte} * {ones_n};\n"));
+        s.push_str(&format!("{pad}let {words_n}: u64 = {src_n}.len / 8;\n"));
+        s.push_str(&format!(
+            "{pad}let {w_n}: &[u64] = __slice_view({src_n}.ptr as ptr, {words_n});\n"
+        ));
+    }
+    for (key, set) in &needle_names {
+        let (ndl_n, nview_n, nfirst_n, nbcast_n) = (&set[0], &set[1], &set[2], &set[3]);
+        let view_expr = match key {
+            FusedNeedleKey::Lit(lit) => str_view_of(&format!("\"{lit}\"")),
+            FusedNeedleKey::Path(n) => format!("Str {{ ptr: {n}.ptr, len: {n}.len }}"),
+        };
+        s.push_str(&format!("{pad}let {ndl_n}: Str = {view_expr};\n"));
+        s.push_str(&format!(
+            "{pad}let {nview_n} = __slice_view({ndl_n}.ptr as ptr, {ndl_n}.len);\n"
+        ));
+        s.push_str(&format!("{pad}let {nfirst_n}: u64 = 0;\n"));
+        s.push_str(&format!(
+            "{pad}if {ndl_n}.len > 0 {{ {nfirst_n} = {nview_n}[0] as u64; }};\n"
+        ));
+        s.push_str(&format!(
+            "{pad}let {nbcast_n}: u64 = {nfirst_n} * {ones_n};\n"
+        ));
+    }
+    s.push_str(&format!("{pad}while {start_n} < {src_n}.len {{\n"));
+    if let Some(byte) = sep_byte {
+        // Inline memchr from {start_n}: same contract as
+        // rsa_memchr({src_n}, byte, {start_n}), the 49885
+        // hoisted scan verbatim.
+        s.push_str(&format!("{pad}    let {idx_n}: i64 = -1 as i64;\n"));
+        s.push_str(&format!("{pad}    if {start_n} < {src_n}.len {{\n"));
+        s.push_str(&format!("{pad}        let {wi_n}: u64 = {start_n} / 8;\n"));
+        s.push_str(&format!(
+            "{pad}        while {wi_n} < {words_n} && {idx_n} < 0 {{\n"
+        ));
+        s.push_str(&format!("{pad}            let {v_n} = {w_n}[{wi_n}] ^ {bcast_n};\n"));
+        s.push_str(&format!(
+            "{pad}            let {m_n} = ({v_n} - {ones_n}) & (0 - {v_n} - 1) & {hi_n};\n"
+        ));
+        s.push_str(&format!("{pad}            if {m_n} != 0 {{\n"));
+        s.push_str(&format!("{pad}                let {i_n}: u64 = {wi_n} * 8;\n"));
+        s.push_str(&format!(
+            "{pad}                if {i_n} < {start_n} {{ {i_n} = {start_n}; }};\n"
+        ));
+        s.push_str(&format!("{pad}                let {end_n}: u64 = {wi_n} * 8 + 8;\n"));
+        s.push_str(&format!(
+            "{pad}                while {i_n} < {end_n} && {idx_n} < 0 {{\n"
+        ));
+        s.push_str(&format!(
+            "{pad}                    if {view_n}[{i_n}] == {byte} {{ {idx_n} = {i_n} as i64; }};\n"
+        ));
+        s.push_str(&format!("{pad}                    {i_n} = {i_n} + 1;\n"));
+        s.push_str(&format!("{pad}                }}\n"));
+        s.push_str(&format!("{pad}            }};\n"));
+        s.push_str(&format!("{pad}            {wi_n} = {wi_n} + 1;\n"));
+        s.push_str(&format!("{pad}        }}\n"));
+        s.push_str(&format!("{pad}        if {idx_n} < 0 {{\n"));
+        s.push_str(&format!("{pad}            let {i_n}: u64 = {words_n} * 8;\n"));
+        s.push_str(&format!(
+            "{pad}            if {i_n} < {start_n} {{ {i_n} = {start_n}; }};\n"
+        ));
+        s.push_str(&format!(
+            "{pad}            while {i_n} < {src_n}.len && {idx_n} < 0 {{\n"
+        ));
+        s.push_str(&format!(
+            "{pad}                if {view_n}[{i_n}] == {byte} {{ {idx_n} = {i_n} as i64; }};\n"
+        ));
+        s.push_str(&format!("{pad}                {i_n} = {i_n} + 1;\n"));
+        s.push_str(&format!("{pad}            }}\n"));
+        s.push_str(&format!("{pad}        }};\n"));
+        s.push_str(&format!("{pad}    }};\n"));
+    } else {
+        s.push_str(&format!(
+            "{pad}    let {idx_n} = rsa_str_index_of({src_n}, {sep_n}, {start_n});\n"
+        ));
+    }
+    s.push_str(&format!("{pad}    let {pstart_n}: u64 = {start_n};\n"));
+    s.push_str(&format!("{pad}    let {pend_n}: u64 = {src_n}.len;\n"));
+    s.push_str(&format!("{pad}    if {idx_n} >= 0 {{\n"));
+    s.push_str(&format!("{pad}        {pend_n} = {idx_n} as u64;\n"));
+    s.push_str(&format!(
+        "{pad}        {start_n} = {idx_n} as u64 + {sep_n}.len;\n"
+    ));
+    s.push_str(&format!("{pad}    }} else {{\n"));
+    s.push_str(&format!("{pad}        {start_n} = {src_n}.len;\n"));
+    s.push_str(&format!("{pad}    }};\n"));
+    s.push_str(&format!(
+        "{pad}    let {var}: Str = str_slice({src_n}, {pstart_n}, {pend_n});\n"
+    ));
+    // Fused hit scans: the lean contains algorithm over the
+    // part range with the hoisted needle state -- no per-line
+    // call, view construction, division, or broadcast multiply.
+    for (_, set) in &needle_names {
+        let (ndl_n, nview_n, nfirst_n, nbcast_n, hit_n) =
+            (&set[0], &set[1], &set[2], &set[3], &set[4]);
+        let (hlast_n, hwi_n, hv_n, hm_n, hii_n, hiend_n, hj_n, hok_n) = (
+            &set[5], &set[6], &set[7], &set[8], &set[9], &set[10], &set[11], &set[12],
+        );
+        s.push_str(&format!("{pad}    let {hit_n}: u64 = 0;\n"));
+        s.push_str(&format!("{pad}    if {ndl_n}.len == 0 {{ {hit_n} = 1; }};\n"));
+        s.push_str(&format!(
+            "{pad}    if {ndl_n}.len > 0 && {ndl_n}.len <= {pend_n} - {pstart_n} {{\n"
+        ));
+        s.push_str(&format!(
+            "{pad}        let {hlast_n}: u64 = {pend_n} - {ndl_n}.len;\n"
+        ));
+        s.push_str(&format!("{pad}        let {hwi_n}: u64 = {pstart_n} / 8;\n"));
+        s.push_str(&format!(
+            "{pad}        while {hwi_n} < {words_n} && {hit_n} == 0 {{\n"
+        ));
+        s.push_str(&format!(
+            "{pad}            let {hv_n} = {w_n}[{hwi_n}] ^ {nbcast_n};\n"
+        ));
+        s.push_str(&format!(
+            "{pad}            let {hm_n} = ({hv_n} - {ones_n}) & (0 - {hv_n} - 1) & {hi_n};\n"
+        ));
+        s.push_str(&format!("{pad}            if {hm_n} != 0 {{\n"));
+        s.push_str(&format!("{pad}                let {hii_n}: u64 = {hwi_n} * 8;\n"));
+        s.push_str(&format!(
+            "{pad}                if {hii_n} < {pstart_n} {{ {hii_n} = {pstart_n}; }};\n"
+        ));
+        s.push_str(&format!(
+            "{pad}                let {hiend_n}: u64 = {hwi_n} * 8 + 8;\n"
+        ));
+        s.push_str(&format!(
+            "{pad}                if {hiend_n} > {hlast_n} + 1 {{ {hiend_n} = {hlast_n} + 1; }};\n"
+        ));
+        s.push_str(&format!(
+            "{pad}                while {hii_n} < {hiend_n} && {hit_n} == 0 {{\n"
+        ));
+        s.push_str(&format!(
+            "{pad}                    if {view_n}[{hii_n}] as u64 == {nfirst_n} {{\n"
+        ));
+        s.push_str(&format!("{pad}                        let {hj_n}: u64 = 1;\n"));
+        s.push_str(&format!("{pad}                        let {hok_n}: bool = true;\n"));
+        s.push_str(&format!(
+            "{pad}                        while {hj_n} < {ndl_n}.len {{\n"
+        ));
+        s.push_str(&format!(
+            "{pad}                            if {view_n}[{hii_n} + {hj_n}] != {nview_n}[{hj_n}] {{ {hok_n} = false; {hj_n} = {ndl_n}.len; }} else {{ {hj_n} = {hj_n} + 1; }};\n"
+        ));
+        s.push_str(&format!("{pad}                        }}\n"));
+        s.push_str(&format!(
+            "{pad}                        if {hok_n} {{ {hit_n} = 1; }};\n"
+        ));
+        s.push_str(&format!("{pad}                    }};\n"));
+        s.push_str(&format!("{pad}                    {hii_n} = {hii_n} + 1;\n"));
+        s.push_str(&format!("{pad}                }}\n"));
+        s.push_str(&format!("{pad}            }};\n"));
+        s.push_str(&format!("{pad}            {hwi_n} = {hwi_n} + 1;\n"));
+        s.push_str(&format!("{pad}        }}\n"));
+        s.push_str(&format!("{pad}        if {hit_n} == 0 {{\n"));
+        s.push_str(&format!(
+            "{pad}            let {hii_n}: u64 = {words_n} * 8;\n"
+        ));
+        s.push_str(&format!(
+            "{pad}            if {hii_n} < {pstart_n} {{ {hii_n} = {pstart_n}; }};\n"
+        ));
+        s.push_str(&format!(
+            "{pad}            while {hii_n} <= {hlast_n} && {hit_n} == 0 {{\n"
+        ));
+        s.push_str(&format!(
+            "{pad}                if {view_n}[{hii_n}] as u64 == {nfirst_n} {{\n"
+        ));
+        s.push_str(&format!("{pad}                    let {hj_n}: u64 = 1;\n"));
+        s.push_str(&format!("{pad}                    let {hok_n}: bool = true;\n"));
+        s.push_str(&format!(
+            "{pad}                    while {hj_n} < {ndl_n}.len {{\n"
+        ));
+        s.push_str(&format!(
+            "{pad}                        if {view_n}[{hii_n} + {hj_n}] != {nview_n}[{hj_n}] {{ {hok_n} = false; {hj_n} = {ndl_n}.len; }} else {{ {hj_n} = {hj_n} + 1; }};\n"
+        ));
+        s.push_str(&format!("{pad}                    }}\n"));
+        s.push_str(&format!(
+            "{pad}                    if {hok_n} {{ {hit_n} = 1; }};\n"
+        ));
+        s.push_str(&format!("{pad}                }};\n"));
+        s.push_str(&format!("{pad}                {hii_n} = {hii_n} + 1;\n"));
+        s.push_str(&format!("{pad}            }}\n"));
+        s.push_str(&format!("{pad}        }};\n"));
+        s.push_str(&format!("{pad}    }};\n"));
+    }
+    if !needle_names.is_empty() {
+        cx.fused_split.borrow_mut().push(FusedSplitCtx {
+            var: var.to_string(),
+            needles: needle_names
+                .iter()
+                .map(|(k, set)| (k.clone(), set[4].clone()))
+                .collect(),
+        });
+    }
+    let mut body_s = String::new();
+    let mut body_err: Option<RsaError> = None;
+    for stmt in body {
+        match lower_stmt(stmt, ind + 1, in_main, ret_ty, fname, cur, locals, body_strs, cx) {
+            Ok(text) => body_s.push_str(&text),
+            Err(e) => {
+                body_err = Some(e);
+                break;
+            }
+        }
+    }
+    if !needle_names.is_empty() {
+        cx.fused_split.borrow_mut().pop();
+    }
+    if let Some(e) = body_err {
+        return Err(e);
+    }
+    s.push_str(&body_s);
+    s.push_str(&format!("{pad}}}\n"));
+    Ok(s)
 }
 
 /// Lower `if`/`else if`/`else` as a value-less chain: no leading pad, no
@@ -15873,6 +16618,31 @@ fn lower_expr(
             // rule; a computed String/Str value has no proven view
             // here (S05) and is rejected the same way.
             if name == "contains" {
+                // Fused split+contains (muse 49926): inside a
+                // `for part in s.split_terminator(sep)` loop whose
+                // body tests a loop-invariant needle, the hit was
+                // precomputed inline per part (see
+                // `lower_for_split_terminator`); the site lowers
+                // to the hit test. The innermost context naming
+                // this variable decides -- a shadowed variable
+                // never reaches an outer context.
+                if args.len() == 1 {
+                    if let Expr::Path(v) = recv.as_ref() {
+                        if let Some(key) = fused_needle_key(&args[0]) {
+                            let stack = cx.fused_split.borrow();
+                            for ctx in stack.iter().rev() {
+                                if ctx.var == *v {
+                                    if let Some((_, hit)) =
+                                        ctx.needles.iter().find(|(k, _)| *k == key)
+                                    {
+                                        return Ok(format!("({hit} == 1)"));
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
                 if args.len() != 1 {
                     return Err(RsaError::lower(format!(
                         "in fn '{fname}': `.contains()` takes exactly one argument"
@@ -16013,9 +16783,9 @@ fn lower_expr(
             // bare value is an iterator in Rust, which has no lowering
             // here — a loud rejection, not a whitelist miss (same
             // shape as the `.chars()` rule above).
-            if name == "split" {
+            if name == "split" || name == "split_terminator" {
                 return Err(RsaError::lower(format!(
-                    "in fn '{fname}': `.split()` only lowers as a `for..in` iterable or with `.collect()`, not as a bare value"
+                    "in fn '{fname}': `.{name}()` only lowers as a `for..in` iterable or with `.collect()`, not as a bare value"
                 )));
             }
             // D-IMPL-4 (muse 42833): `.collect()` only lowers on a
@@ -16044,24 +16814,20 @@ fn lower_expr(
                     args: sargs,
                 } = recv.as_ref()
                 {
-                    if sname.as_str() == "split" {
+                    if sname.as_str() == "split" || sname.as_str() == "split_terminator" {
                         let (recv_view, sep_view, arm) = split_call_views(
-                            srecv, sargs, in_main, fname, ret_ty, cur, locals, local_strs, cx,
+                            srecv, sargs, sname, in_main, fname, ret_ty, cur, locals, local_strs,
+                            cx,
                         )?;
                         // D-IMPL-4-G2 (muse 43115): the empty
                         // separator takes the per-rune helper, which
                         // takes only the receiver.
-                        let call = match arm {
-                            SplitArm::Single => format!(
-                                "rsa_str_split_collect({recv_view}, {sep_view})"
-                            ),
-                            SplitArm::Multi => format!(
-                                "rsa_str_split_collect_multi({recv_view}, {sep_view})"
-                            ),
-                            SplitArm::Empty => format!(
-                                "rsa_str_split_collect_empty({recv_view})"
-                            ),
-                        };
+                        let call = split_collect_call(
+                            sname.as_str() == "split_terminator",
+                            arm,
+                            &recv_view,
+                            &sep_view,
+                        );
                         return Ok(call);
                     }
                 }
@@ -19662,6 +20428,96 @@ mod tests {
         assert!(sla.contains("return rsa_memchr(s, nview[0] as u64, from);"), "{sla}");
         assert!(sla.contains("let __s09_part_idx = rsa_str_index_of(__s09_part_src, __s09_part_sep, __s09_part_start);"), "{sla}");
         assert!(!sla.contains("__s09_part_bcast"), "{sla}");
+    }
+
+    #[test]
+    fn emits_split_terminator_fused_contains_49926() {
+        // muse 49926: the fused split+contains native form -- a
+        // split_terminator streaming loop hoists the invariant
+        // needle state and precomputes the hit inline per part;
+        // the contains site tests the hit, no helper call.
+        let sla = emit(
+            "fn scan(text: String, pattern: &str) -> i64 { let mut hits: i64 = 0; for line in text.split_terminator(\"\\n\") { if line.contains(pattern) { hits = hits + 1; } } return hits; } fn main() -> i32 { return scan(format!(\"a\\nb\\n\"), \"b\") as i32; }",
+        );
+        assert!(sla.contains("while __s09_line_start < __s09_line_src.len {"), "{sla}");
+        assert!(sla.contains("let __s09_line_ndl: Str = Str { ptr: pattern.ptr, len: pattern.len };"), "{sla}");
+        assert!(sla.contains("let __s09_line_nbcast: u64 = __s09_line_nfirst * __s09_line_ones;"), "{sla}");
+        assert!(sla.contains("let __s09_line_hit: u64 = 0;"), "{sla}");
+        assert!(sla.contains("if (__s09_line_hit == 1) {"), "{sla}");
+        assert!(!sla.contains("rsa_str_contains(line"), "{sla}");
+    }
+
+    #[test]
+    fn emits_split_terminator_fused_literal_needle_49926() {
+        let sla = emit(
+            "fn main() -> i32 { let s = format!(\"a,b,c\"); let mut hits: i64 = 0; for part in s.split_terminator(\",\") { if part.contains(\"b\") { hits = hits + 1; } } println!(\"{}\", hits); return 0; }",
+        );
+        assert!(sla.contains("let __s09_part_hit: u64 = 0;"), "{sla}");
+        assert!(sla.contains("if (__s09_part_hit == 1) {"), "{sla}");
+        assert!(!sla.contains("rsa_str_contains(part"), "{sla}");
+    }
+
+    #[test]
+    fn emits_split_terminator_contains_fallback_49926() {
+        // A needle the body rebinds is not loop-invariant: no
+        // fusion, the contains site keeps the helper call.
+        let sla = emit(
+            "fn main() -> i32 { let s = format!(\"a,b,c\"); let mut pat: &str = \"b\"; let mut hits: i64 = 0; for part in s.split_terminator(\",\") { if part.contains(pat) { hits = hits + 1; } pat = \"c\"; } println!(\"{}\", hits); return 0; }",
+        );
+        assert!(sla.contains("rsa_str_contains(part, pat)"), "{sla}");
+        assert!(!sla.contains("__s09_part_hit"), "{sla}");
+        // Terminator loop shape still applies.
+        assert!(sla.contains("while __s09_part_start < __s09_part_src.len {"), "{sla}");
+    }
+
+    #[test]
+    fn emits_split_terminator_multirune_no_fusion_49926() {
+        // A multi-rune separator keeps the index_of cursor and
+        // does not fuse (the hoisted-memchr bound).
+        let sla = emit(
+            "fn main() -> i32 { let s = format!(\"a::b::c\"); for part in s.split_terminator(\"::\") { if part.contains(\"b\") { println!(\"{}\", part); } } return 0; }",
+        );
+        assert!(sla.contains("let __s09_part_idx = rsa_str_index_of(__s09_part_src, __s09_part_sep, __s09_part_start);"), "{sla}");
+        assert!(sla.contains("rsa_str_contains(part"), "{sla}");
+        assert!(!sla.contains("__s09_part_hit"), "{sla}");
+        assert!(sla.contains("fn rsa_str_split_terminator_collect_multi(s: Str, sep: Str) -> Vec<Str> {"), "{sla}");
+    }
+
+    #[test]
+    fn emits_split_terminator_collect_via_helper_49926() {
+        let sla = emit(
+            "fn main() -> i32 { let s = format!(\"a,b,\"); let parts: Vec<&str> = s.split_terminator(\",\").collect(); println!(\"{}\", parts[0]); return 0; }",
+        );
+        assert!(sla.contains("let parts: Vec<Str> = rsa_str_split_terminator_collect(Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) }, Str { ptr: STR_PTR(\",\") as u64, len: STR_LEN(\",\") });"), "{sla}");
+        assert!(sla.contains("fn rsa_str_split_terminator_collect(s: Str, sep: Str) -> Vec<Str> {"), "{sla}");
+        assert!(!sla.contains("fn rsa_str_split_collect(s: Str, sep: Str) -> Vec<Str> {"), "{sla}");
+    }
+
+    #[test]
+    fn emits_split_terminator_empty_collect_49926() {
+        let sla = emit(
+            "fn main() -> i32 { let s = format!(\"ab\"); let parts: Vec<&str> = s.split_terminator(\"\").collect(); println!(\"{}\", parts[1]); return 0; }",
+        );
+        assert!(sla.contains("rsa_str_split_terminator_collect_empty("), "{sla}");
+        assert!(sla.contains("fn rsa_str_split_terminator_collect_empty(s: Str) -> Vec<Str> {"), "{sla}");
+    }
+
+    #[test]
+    fn emits_split_terminator_iterator_next_49926() {
+        let sla = emit(
+            "fn main() -> i32 { let s = format!(\"a,b,\"); let mut it = s.split_terminator(\",\"); let first = it.next(); match first { Some(v) => { println!(\"got {}\", v); }, None => { println!(\"got none\"); }, } return 0; }",
+        );
+        assert!(sla.contains("let __g3_it_parts: Vec<Str> = rsa_str_split_terminator_collect("), "{sla}");
+    }
+
+    #[test]
+    fn rejects_split_terminator_bare_value_49926() {
+        let f = parse_source(
+            "fn main() -> i32 { let s = format!(\"a,b\"); let it = s.split_terminator(\",\"); let it2 = it; return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("has no value form in v1"), "{e}");
     }
 
     #[test]

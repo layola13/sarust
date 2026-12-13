@@ -496,7 +496,15 @@ const STR_SLICE_HELPER: &str = r#"fn rsa_str_slice(s: Str, lo: u64, hi: u64) -> 
 /// helper below, and (c) hoists the memchr state (views, broadcast,
 /// word count) out of the streaming split loop when the separator
 /// is a single-byte literal, inlining the scan there (measured
-/// split+contains probe 1.42 -> 1.22s; a fully fused inline
+/// split+contains probe 1.42 -> 1.22s; muse 51702: the word
+/// loop is unrolled four-wide (OR of the four haszero masks,
+/// per-word fallback only on a candidate block) -- plain
+/// high100 output-assembly variants (inline write_ln,
+/// persistent newline view, tail byte loop, shift-merge,
+/// newline word RMW, 1M buffer) all measured neutral or
+/// worse, while the whole-text binary NUL scan through this
+/// helper was the remaining provable term: isolated 30x
+/// 100MB contains("\0") min 1.52 -> 0.97s. A fully fused inline
 /// split+contains probe reached 0.67s, but no native surface
 /// expresses that fusion yet -- registered, not invented).
 const MEMCHR_HELPER: &str = r#"fn rsa_memchr(s: Str, byte: u64, from: u64) -> i64 {
@@ -510,6 +518,35 @@ const MEMCHR_HELPER: &str = r#"fn rsa_memchr(s: Str, byte: u64, from: u64) -> i6
     let words: u64 = s.len / 8;
     let w: &[u64] = __slice_view(s.ptr as ptr, words);
     let wi: u64 = from / 8;
+    while wi + 4 <= words {
+        let v0 = w[wi] ^ bcast;
+        let v1 = w[wi + 1] ^ bcast;
+        let v2 = w[wi + 2] ^ bcast;
+        let v3 = w[wi + 3] ^ bcast;
+        let m = ((v0 - ones) & (0 - v0 - 1) & hi) | ((v1 - ones) & (0 - v1 - 1) & hi) | ((v2 - ones) & (0 - v2 - 1) & hi) | ((v3 - ones) & (0 - v3 - 1) & hi);
+        if m != 0 {
+            let k: u64 = 0;
+            while k < 4 {
+                let v = w[wi + k] ^ bcast;
+                let mm = (v - ones) & (0 - v - 1) & hi;
+                if mm != 0 {
+                    let i: u64 = (wi + k) * 8;
+                    if i < from {
+                        i = from;
+                    };
+                    let end: u64 = (wi + k) * 8 + 8;
+                    while i < end {
+                        if view[i] as u64 == byte {
+                            return i as i64;
+                        };
+                        i = i + 1;
+                    }
+                };
+                k = k + 1;
+            }
+        };
+        wi = wi + 4;
+    }
     while wi < words {
         let v = w[wi] ^ bcast;
         let m = (v - ones) & (0 - v - 1) & hi;

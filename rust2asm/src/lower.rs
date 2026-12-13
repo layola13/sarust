@@ -1111,7 +1111,19 @@ const INDEX_OF_HELPER: &str = r#"fn rsa_str_index_of(s: Str, ndl: Str, from: u64
 /// part is terminated -- the same span copy applies with
 /// the loop's separator index as `term`. Every unproven
 /// alias shape keeps `rsa_buf_write_ln` (see
-/// `span_alias_names`).
+/// `span_alias_names`). Muse 52117:
+/// for the part variable itself the writeln site also
+/// passes the split loop's hoisted source word view and
+/// the part start, and `rsa_buf_write_ln_span_w` copies
+/// through that view when the part start, the span length
+/// and the buffer position are all word-aligned (the
+/// bulk-output steady state), dropping the span copy's
+/// last per-line `__slice_view` (a heap alloc per line,
+/// muse 51420); every other shape falls back to
+/// `rsa_buf_write_ln_span` unchanged. Proven aliases
+/// (`oline`) keep the plain span form: their bytes live
+/// in the source text, not necessarily in the split
+/// receiver the word view covers.
 /// endian assumption: a little-endian tail-merge variant
 /// measured no better than this portable form (plain
 /// high100 min/med 0.718/0.819 vs 0.668/0.819 same window). Deviations, named: only the
@@ -1492,6 +1504,39 @@ fn rsa_buf_write_ln_span(buf: &Vec<u64>, pos: &i64, cap: &i64, s: Str, term: i64
     let dv = __slice_view((q as u64) as ptr, (*cap) as u64);
     dv[(*pos) as u64] = 10;
     *pos = (*pos) + 1;
+}
+fn rsa_buf_write_ln_span_w(buf: &Vec<u64>, pos: &i64, cap: &i64, s: Str, term: i64, sw: &[u64], pstart: u64) {
+    if term >= 0 && pstart % 8 == 0 {
+        let total: u64 = s.len + 1;
+        if total % 8 == 0 && (*pos) % 8 == 0 {
+            if (*pos) + total as i64 > (*cap) {
+                if !rsa_buf_reserve(buf, pos, cap, total as i64) {
+                    rsa_buf_write_ln_span(buf, pos, cap, s, term);
+                    return;
+                };
+            };
+            if (*pos) % 8 == 0 {
+                let words: u64 = total / 8;
+                let base: u64 = (*pos) as u64 / 8;
+                let woff: u64 = pstart / 8;
+                let i: u64 = 0;
+                while i + 4 <= words {
+                    buf[base + i] = sw[woff + i];
+                    buf[base + i + 1] = sw[woff + i + 1];
+                    buf[base + i + 2] = sw[woff + i + 2];
+                    buf[base + i + 3] = sw[woff + i + 3];
+                    i = i + 4;
+                }
+                while i < words {
+                    buf[base + i] = sw[woff + i];
+                    i = i + 1;
+                }
+                *pos = (*pos) + total as i64;
+                return;
+            };
+        };
+    };
+    rsa_buf_write_ln_span(buf, pos, cap, s, term);
 }
 "#;
 /// Direct-stdout piece helpers (muse 50531, scratch assembly
@@ -7016,6 +7061,12 @@ struct FusedSplitCtx {
 struct SpanMergeCtx {
     var: String,
     idx: String,
+    /// The loop's hoisted source word view and part-start
+    /// binding (muse 52117): the part variable's writeln
+    /// copies through the view when aligned (see
+    /// `rsa_buf_write_ln_span_w`).
+    w: String,
+    pstart: String,
     /// Proven slice aliases of the part in the source text
     /// (muse 51908, the -i `oline` shape): each ends at the
     /// separator index, so the same span copy applies.
@@ -17491,19 +17542,38 @@ fn lower_expr_stmt(
             // its source terminator as one span when terminated.
             if base_name == "writeln_str" && suffix_byte.is_none() {
                 if let Expr::Path(v) = &args[1] {
-                    let idx = {
+                    let found = {
                         let stack = cx.span_merge.borrow();
                         stack
                             .iter()
                             .rev()
                             .find(|c| &c.var == v || c.aliases.iter().any(|a| a == v))
-                            .map(|c| c.idx.clone())
+                            .map(|c| {
+                                (
+                                    c.idx.clone(),
+                                    if &c.var == v {
+                                        Some((c.w.clone(), c.pstart.clone()))
+                                    } else {
+                                        None
+                                    },
+                                )
+                            })
                     };
-                    if let Some(idx) = idx {
+                    if let Some((idx, word_view)) = found {
                         if view == *v {
-                            return Ok(format!(
-                                "{pad}rsa_buf_write_ln_span(&{buf}, &{pos}, &{cap}, {view}, {idx});\n"
-                            ));
+                            // Muse 52117: the part variable
+                            // itself copies through the loop's
+                            // hoisted source word view when
+                            // aligned; proven aliases keep the
+                            // plain span form.
+                            return Ok(match word_view {
+                                Some((w, pstart)) => format!(
+                                    "{pad}rsa_buf_write_ln_span_w(&{buf}, &{pos}, &{cap}, {view}, {idx}, {w}, {pstart});\n"
+                                ),
+                                None => format!(
+                                    "{pad}rsa_buf_write_ln_span(&{buf}, &{pos}, &{cap}, {view}, {idx});\n"
+                                ),
+                            });
                         }
                     }
                 }
@@ -18201,6 +18271,15 @@ fn lower_for_split_terminator(
     let mok_n = alloc("mok", &mut names);
     let mhlast_n = alloc("mhlast", &mut names);
     let mj_n = alloc("mj", &mut names);
+    // Muse 52117 mask-locate names (merged arm): the
+    // little-endian probe and the working mask / locate
+    // temporaries for the separator and candidate scans.
+    let le_n = alloc("le", &mut names);
+    let probe_n = alloc("probe", &mut names);
+    let mm_n = alloc("mm", &mut names);
+    let hmm_n = alloc("hmm", &mut names);
+    let k_n = alloc("k", &mut names);
+    let t_n = alloc("t", &mut names);
     // Muse 52058: first-byte / verify-byte match conditions,
     // fold-aware only for an elided fold; otherwise the
     // emitted text is byte-identical to the plain form.
@@ -18302,6 +18381,21 @@ fn lower_for_split_terminator(
             "{pad}if {ndl_n}.len <= {src_n}.len {{ {mhlast_n} = {src_n}.len - {ndl_n}.len; }} else {{ {mok_n} = 0; }};\n"
         ));
     }
+    if merged {
+        // Muse 52117: mask-locate (below) reads the first
+        // set mask bit as the first matching byte, which is
+        // the little-endian bit order; probe the byte order
+        // once beside the loop and byte-reverse the working
+        // mask on a big-endian target instead of keeping a
+        // second byte-loop form.
+        s.push_str(&format!("{pad}let {le_n}: u64 = 0;\n"));
+        s.push_str(&format!(
+            "{pad}let {probe_n}: &[u64] = __slice_view(STR_PTR(\"abcdefgh\") as ptr, 1);\n"
+        ));
+        s.push_str(&format!(
+            "{pad}if ({probe_n}[0] & 255) == 97 {{ {le_n} = 1; }};\n"
+        ));
+    }
     s.push_str(&format!("{pad}while {start_n} < {src_n}.len {{\n"));
     if merged {
         // muse 50125 merged single pass: each word is tested
@@ -18330,19 +18424,50 @@ fn lower_for_split_terminator(
         s.push_str(&format!(
             "{pad}        let {m_n} = ({v_n} - {ones_n}) & (0 - {v_n} - 1) & {hi_n};\n"
         ));
+        // Muse 52117 mask-locate: iterate the separator
+        // mask's set bits in byte order (binary search on
+        // the 0x80-per-byte mask) instead of scanning all
+        // eight bytes of a candidate word. Every located
+        // byte is verified against the separator, so SWAR
+        // false positives and pre-start bits in the first
+        // word are skipped exactly as the byte loop skipped
+        // them; true matches always set their mask bit.
         s.push_str(&format!("{pad}        if {m_n} != 0 {{\n"));
-        s.push_str(&format!("{pad}            let {i_n}: u64 = {wi_n} * 8;\n"));
+        s.push_str(&format!("{pad}            let {mm_n}: u64 = {m_n};\n"));
+        s.push_str(&format!("{pad}            if {le_n} == 0 {{\n"));
         s.push_str(&format!(
-            "{pad}            if {i_n} < {start_n} {{ {i_n} = {start_n}; }};\n"
-        ));
-        s.push_str(&format!("{pad}            let {end_n}: u64 = {wi_n} * 8 + 8;\n"));
-        s.push_str(&format!(
-            "{pad}            while {i_n} < {end_n} && {idx_n} < 0 {{\n"
+            "{pad}                {mm_n} = (({mm_n} >> 8) & 71777214294589695) | (({mm_n} << 8) & (71777214294589695 << 8));\n"
         ));
         s.push_str(&format!(
-            "{pad}                if {view_n}[{i_n}] == {byte} {{ {idx_n} = {i_n} as i64; }};\n"
+            "{pad}                {mm_n} = (({mm_n} >> 16) & 281470681808895) | (({mm_n} << 16) & (281470681808895 << 16));\n"
         ));
-        s.push_str(&format!("{pad}                {i_n} = {i_n} + 1;\n"));
+        s.push_str(&format!(
+            "{pad}                {mm_n} = ({mm_n} >> 32) | ({mm_n} << 32);\n"
+        ));
+        s.push_str(&format!("{pad}            }};\n"));
+        s.push_str(&format!(
+            "{pad}            while {mm_n} != 0 && {idx_n} < 0 {{\n"
+        ));
+        s.push_str(&format!("{pad}                let {k_n}: u64 = 0;\n"));
+        s.push_str(&format!("{pad}                let {t_n}: u64 = {mm_n};\n"));
+        s.push_str(&format!(
+            "{pad}                if ({t_n} & 2155905152) == 0 {{ {k_n} = {k_n} + 4; {t_n} = {t_n} >> 32; }};\n"
+        ));
+        s.push_str(&format!(
+            "{pad}                if ({t_n} & 32896) == 0 {{ {k_n} = {k_n} + 2; {t_n} = {t_n} >> 16; }};\n"
+        ));
+        s.push_str(&format!(
+            "{pad}                if ({t_n} & 128) == 0 {{ {k_n} = {k_n} + 1; }};\n"
+        ));
+        s.push_str(&format!(
+            "{pad}                let {i_n}: u64 = {wi_n} * 8 + {k_n};\n"
+        ));
+        s.push_str(&format!(
+            "{pad}                if {i_n} >= {start_n} && {view_n}[{i_n}] == {byte} {{ {idx_n} = {i_n} as i64; }};\n"
+        ));
+        s.push_str(&format!(
+            "{pad}                {mm_n} = {mm_n} & (0 - (128 << ({k_n} * 8)) - 1);\n"
+        ));
         s.push_str(&format!("{pad}            }}\n"));
         s.push_str(&format!("{pad}        }};\n"));
         s.push_str(&format!(
@@ -18363,22 +18488,49 @@ fn lower_for_split_terminator(
                 "{pad}            let {hm_n} = ({hv_n} - {ones_n}) & (0 - {hv_n} - 1) & {hi_n};\n"
             ));
         }
+        // Muse 52117 mask-locate, candidate side: same
+        // set-bit iteration as the separator scan; the
+        // start / separator / last-start bounds and the
+        // first-byte check reject exactly the candidates
+        // the byte loop rejected.
         s.push_str(&format!("{pad}            if {hm_n} != 0 {{\n"));
-        s.push_str(&format!("{pad}                let {hii_n}: u64 = {wi_n} * 8;\n"));
-        s.push_str(&format!(
-            "{pad}                if {hii_n} < {start_n} {{ {hii_n} = {start_n}; }};\n"
-        ));
         s.push_str(&format!(
             "{pad}                let {hiend_n}: u64 = {wi_n} * 8 + 8;\n"
         ));
         s.push_str(&format!(
             "{pad}                if {idx_n} >= 0 && {hiend_n} > {idx_n} as u64 {{ {hiend_n} = {idx_n} as u64; }};\n"
         ));
+        s.push_str(&format!("{pad}                let {hmm_n}: u64 = {hm_n};\n"));
+        s.push_str(&format!("{pad}                if {le_n} == 0 {{\n"));
         s.push_str(&format!(
-            "{pad}                while {hii_n} < {hiend_n} && {hit_n} == 0 {{\n"
+            "{pad}                    {hmm_n} = (({hmm_n} >> 8) & 71777214294589695) | (({hmm_n} << 8) & (71777214294589695 << 8));\n"
         ));
         s.push_str(&format!(
-            "{pad}                    if {} && {hii_n} <= {mhlast_n} {{\n", first_eq(hii_n, nfirst_n)
+            "{pad}                    {hmm_n} = (({hmm_n} >> 16) & 281470681808895) | (({hmm_n} << 16) & (281470681808895 << 16));\n"
+        ));
+        s.push_str(&format!(
+            "{pad}                    {hmm_n} = ({hmm_n} >> 32) | ({hmm_n} << 32);\n"
+        ));
+        s.push_str(&format!("{pad}                }};\n"));
+        s.push_str(&format!(
+            "{pad}                while {hmm_n} != 0 && {hit_n} == 0 {{\n"
+        ));
+        s.push_str(&format!("{pad}                    let {k_n}: u64 = 0;\n"));
+        s.push_str(&format!("{pad}                    let {t_n}: u64 = {hmm_n};\n"));
+        s.push_str(&format!(
+            "{pad}                    if ({t_n} & 2155905152) == 0 {{ {k_n} = {k_n} + 4; {t_n} = {t_n} >> 32; }};\n"
+        ));
+        s.push_str(&format!(
+            "{pad}                    if ({t_n} & 32896) == 0 {{ {k_n} = {k_n} + 2; {t_n} = {t_n} >> 16; }};\n"
+        ));
+        s.push_str(&format!(
+            "{pad}                    if ({t_n} & 128) == 0 {{ {k_n} = {k_n} + 1; }};\n"
+        ));
+        s.push_str(&format!(
+            "{pad}                    let {hii_n}: u64 = {wi_n} * 8 + {k_n};\n"
+        ));
+        s.push_str(&format!(
+            "{pad}                    if {hii_n} >= {start_n} && {hii_n} < {hiend_n} && {} && {hii_n} <= {mhlast_n} {{\n", first_eq(hii_n, nfirst_n)
         ));
         s.push_str(&format!("{pad}                        let {hj_n}: u64 = 1;\n"));
         s.push_str(&format!("{pad}                        let {hok_n}: bool = true;\n"));
@@ -18393,7 +18545,9 @@ fn lower_for_split_terminator(
             "{pad}                        if {hok_n} {{ {hit_n} = 1; }};\n"
         ));
         s.push_str(&format!("{pad}                    }};\n"));
-        s.push_str(&format!("{pad}                    {hii_n} = {hii_n} + 1;\n"));
+        s.push_str(&format!(
+            "{pad}                    {hmm_n} = {hmm_n} & (0 - (128 << ({k_n} * 8)) - 1);\n"
+        ));
         s.push_str(&format!("{pad}                }}\n"));
         s.push_str(&format!("{pad}            }};\n"));
         s.push_str(&format!("{pad}        }};\n"));
@@ -18611,6 +18765,8 @@ fn lower_for_split_terminator(
         cx.span_merge.borrow_mut().push(SpanMergeCtx {
             var: var.to_string(),
             idx: idx_n.clone(),
+            w: w_n.clone(),
+            pstart: pstart_n.clone(),
             aliases: span_aliases.clone(),
         });
     }
@@ -20471,7 +20627,7 @@ mod tests {
             "use std::io::Write; fn main() -> i32 { let text: String = format!(\"a\\nb\\n\"); let mut out = std::io::BufWriter::new(std::io::stdout()); for line in text.split_terminator(\"\\n\") { writeln!(out, \"{}\", line); } out.flush(); return 0; }",
         );
         assert!(
-            sla.contains("rsa_buf_write_ln_span(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, line, __s09_line_idx"),
+            sla.contains("rsa_buf_write_ln_span_w(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, line, __s09_line_idx, __s09_line_w, __s09_line_pstart"),
             "{sla}"
         );
         assert!(
@@ -20486,6 +20642,41 @@ mod tests {
             "{sla2}"
         );
         assert!(!sla2.contains("rsa_buf_write_ln_span(&__bw_out_buf"), "{sla2}");
+    }
+
+    #[test]
+    fn emits_mask_locate_and_span_w_52117() {
+        // muse 52117: the merged split+contains loop locates
+        // separator / candidate bytes by iterating mask set
+        // bits (little-endian probe + big-endian byte-reverse
+        // of the working mask), and the part variable's
+        // writeln copies through the loop's hoisted source
+        // word view. The multi-needle (non-merged) loop keeps
+        // its byte scans and no endian probe; its writeln
+        // still takes the span_w form.
+        let sla = emit(
+            "use std::io::Write; fn scan(text: String, pattern: &str) -> i64 { let mut hits: i64 = 0; let mut out = std::io::BufWriter::new(std::io::stdout()); for line in text.split_terminator(\"\\n\") { if line.contains(pattern) { hits = hits + 1; writeln!(out, \"{}\", line); } } out.flush(); return hits; } fn main() -> i32 { return 0; }",
+        );
+        assert!(sla.contains("let __s09_line_le: u64 = 0;"), "{sla}");
+        assert!(sla.contains("let __s09_line_mm: u64 = __s09_line_m;"), "{sla}");
+        assert!(sla.contains("let __s09_line_hmm: u64 = __s09_line_hm;"), "{sla}");
+        assert!(
+            sla.contains("rsa_buf_write_ln_span_w(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, line, __s09_line_idx, __s09_line_w, __s09_line_pstart);"),
+            "{sla}"
+        );
+        assert!(
+            sla.contains("fn rsa_buf_write_ln_span_w(buf: &Vec<u64>, pos: &i64, cap: &i64, s: Str, term: i64, sw: &[u64], pstart: u64)"),
+            "{sla}"
+        );
+        let sla2 = emit(
+            "use std::io::Write; fn scan(text: String) -> i64 { let mut hits: i64 = 0; let mut out = std::io::BufWriter::new(std::io::stdout()); for line in text.split_terminator(\"\\n\") { if line.contains(\"aa\") { hits = hits + 1; } if line.contains(\"bb\") { hits = hits + 1; writeln!(out, \"{}\", line); } } out.flush(); return hits; } fn main() -> i32 { return 0; }",
+        );
+        assert!(!sla2.contains("__s09_line_mm"), "{sla2}");
+        assert!(!sla2.contains("__s09_line_le"), "{sla2}");
+        assert!(
+            sla2.contains("rsa_buf_write_ln_span_w(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, line, __s09_line_idx, __s09_line_w, __s09_line_pstart);"),
+            "{sla2}"
+        );
     }
 
     #[test]

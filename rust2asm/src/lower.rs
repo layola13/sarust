@@ -584,7 +584,14 @@ const MEMCHR_HELPER: &str = r#"fn rsa_memchr(s: Str, byte: u64, from: u64) -> i6
 /// `last / 8` division -- the candidate byte loop clamps to
 /// `last + 1` instead. Empty needle is true, over-long needle
 /// false, exactly the old `(rsa_str_index_of(..) >= 0)` contract.
-/// A single-byte needle routes to `rsa_memchr`.
+/// A single-byte needle routes to `rsa_memchr`. Muse 51972: the
+/// word loop is unrolled four-wide with stored masks (m0..m3,
+/// candidate words byte-scanned from the stored mask, no mask
+/// recompute -- the recompute-by-k form measured +12% on a
+/// candidate-dense miss; stored-mask measured -14% min on a
+/// no-candidate 100MB miss and -8% min candidate-dense, 20
+/// scans per run, same-window interleaved). The single-word
+/// loop and byte tail below keep the remainder.
 const CONTAINS_HELPER: &str = r#"fn rsa_str_contains(s: Str, ndl: Str) -> bool {
     if ndl.len == 0 {
         return true;
@@ -605,6 +612,119 @@ const CONTAINS_HELPER: &str = r#"fn rsa_str_contains(s: Str, ndl: Str) -> bool {
     let words: u64 = s.len / 8;
     let w: &[u64] = __slice_view(s.ptr as ptr, words);
     let wi: u64 = 0;
+    while wi + 4 <= words {
+        let v0 = w[wi] ^ bcast;
+        let v1 = w[wi + 1] ^ bcast;
+        let v2 = w[wi + 2] ^ bcast;
+        let v3 = w[wi + 3] ^ bcast;
+        let m0 = (v0 - ones) & (0 - v0 - 1) & hi;
+        let m1 = (v1 - ones) & (0 - v1 - 1) & hi;
+        let m2 = (v2 - ones) & (0 - v2 - 1) & hi;
+        let m3 = (v3 - ones) & (0 - v3 - 1) & hi;
+        if (m0 | m1 | m2 | m3) != 0 {
+            if m0 != 0 {
+                let i: u64 = (wi + 0) * 8;
+                let end: u64 = (wi + 0) * 8 + 8;
+                if end > last + 1 {
+                    end = last + 1;
+                };
+                while i < end {
+                    if view[i] == first {
+                        let j: u64 = 1;
+                        let ok: bool = true;
+                        while j < ndl.len {
+                            if view[i + j] != nview[j] {
+                                ok = false;
+                                j = ndl.len;
+                            } else {
+                                j = j + 1;
+                            };
+                        }
+                        if ok {
+                            return true;
+                        };
+                    };
+                    i = i + 1;
+                }
+            };
+            if m1 != 0 {
+                let i: u64 = (wi + 1) * 8;
+                let end: u64 = (wi + 1) * 8 + 8;
+                if end > last + 1 {
+                    end = last + 1;
+                };
+                while i < end {
+                    if view[i] == first {
+                        let j: u64 = 1;
+                        let ok: bool = true;
+                        while j < ndl.len {
+                            if view[i + j] != nview[j] {
+                                ok = false;
+                                j = ndl.len;
+                            } else {
+                                j = j + 1;
+                            };
+                        }
+                        if ok {
+                            return true;
+                        };
+                    };
+                    i = i + 1;
+                }
+            };
+            if m2 != 0 {
+                let i: u64 = (wi + 2) * 8;
+                let end: u64 = (wi + 2) * 8 + 8;
+                if end > last + 1 {
+                    end = last + 1;
+                };
+                while i < end {
+                    if view[i] == first {
+                        let j: u64 = 1;
+                        let ok: bool = true;
+                        while j < ndl.len {
+                            if view[i + j] != nview[j] {
+                                ok = false;
+                                j = ndl.len;
+                            } else {
+                                j = j + 1;
+                            };
+                        }
+                        if ok {
+                            return true;
+                        };
+                    };
+                    i = i + 1;
+                }
+            };
+            if m3 != 0 {
+                let i: u64 = (wi + 3) * 8;
+                let end: u64 = (wi + 3) * 8 + 8;
+                if end > last + 1 {
+                    end = last + 1;
+                };
+                while i < end {
+                    if view[i] == first {
+                        let j: u64 = 1;
+                        let ok: bool = true;
+                        while j < ndl.len {
+                            if view[i + j] != nview[j] {
+                                ok = false;
+                                j = ndl.len;
+                            } else {
+                                j = j + 1;
+                            };
+                        }
+                        if ok {
+                            return true;
+                        };
+                    };
+                    i = i + 1;
+                }
+            };
+        };
+        wi = wi + 4;
+    }
     while wi < words {
         let v = w[wi] ^ bcast;
         let m = (v - ones) & (0 - v - 1) & hi;
@@ -676,7 +796,11 @@ const CONTAINS_HELPER: &str = r#"fn rsa_str_contains(s: Str, ndl: Str) -> bool {
 /// byte-scanned with the original verify loop, and the <8-byte
 /// tail keeps the byte loop, so semantics are unchanged: first
 /// index >= `from`, -1 on miss, `from` (clamped to len) for an
-/// empty needle -- exactly the extern's contract. Measured 32MB
+/// empty needle -- exactly the extern's contract. Muse 51972:
+/// the word loop is unrolled four-wide with stored masks, the
+/// same form as `rsa_str_contains` (multi-rune split miss scan
+/// over 100MB, 20 scans per run: med -10% same-window). The
+/// single-word loop and byte tail keep the remainder. Measured 32MB
 /// whole-text NUL miss scan stage 0.139s -> 0.017s on 25027.
 const INDEX_OF_HELPER: &str = r#"fn rsa_str_index_of(s: Str, ndl: Str, from: u64) -> i64 {
     if ndl.len == 0 {
@@ -704,6 +828,131 @@ const INDEX_OF_HELPER: &str = r#"fn rsa_str_index_of(s: Str, ndl: Str, from: u64
     let words: u64 = s.len / 8;
     let w: &[u64] = __slice_view(s.ptr as ptr, words);
     let wi: u64 = from / 8;
+    while wi + 4 <= words {
+        let v0 = w[wi] ^ bcast;
+        let v1 = w[wi + 1] ^ bcast;
+        let v2 = w[wi + 2] ^ bcast;
+        let v3 = w[wi + 3] ^ bcast;
+        let m0 = (v0 - ones) & (0 - v0 - 1) & hi;
+        let m1 = (v1 - ones) & (0 - v1 - 1) & hi;
+        let m2 = (v2 - ones) & (0 - v2 - 1) & hi;
+        let m3 = (v3 - ones) & (0 - v3 - 1) & hi;
+        if (m0 | m1 | m2 | m3) != 0 {
+            if m0 != 0 {
+                let i: u64 = (wi + 0) * 8;
+                        if i < from {
+                            i = from;
+                        };
+                let end: u64 = (wi + 0) * 8 + 8;
+                if end > last + 1 {
+                    end = last + 1;
+                };
+                while i < end {
+                    if view[i] == first {
+                        let j: u64 = 1;
+                        let ok: bool = true;
+                        while j < ndl.len {
+                            if view[i + j] != nview[j] {
+                                ok = false;
+                                j = ndl.len;
+                            } else {
+                                j = j + 1;
+                            };
+                        }
+                        if ok {
+                            return i as i64;
+                        };
+                    };
+                    i = i + 1;
+                }
+            };
+            if m1 != 0 {
+                let i: u64 = (wi + 1) * 8;
+                        if i < from {
+                            i = from;
+                        };
+                let end: u64 = (wi + 1) * 8 + 8;
+                if end > last + 1 {
+                    end = last + 1;
+                };
+                while i < end {
+                    if view[i] == first {
+                        let j: u64 = 1;
+                        let ok: bool = true;
+                        while j < ndl.len {
+                            if view[i + j] != nview[j] {
+                                ok = false;
+                                j = ndl.len;
+                            } else {
+                                j = j + 1;
+                            };
+                        }
+                        if ok {
+                            return i as i64;
+                        };
+                    };
+                    i = i + 1;
+                }
+            };
+            if m2 != 0 {
+                let i: u64 = (wi + 2) * 8;
+                        if i < from {
+                            i = from;
+                        };
+                let end: u64 = (wi + 2) * 8 + 8;
+                if end > last + 1 {
+                    end = last + 1;
+                };
+                while i < end {
+                    if view[i] == first {
+                        let j: u64 = 1;
+                        let ok: bool = true;
+                        while j < ndl.len {
+                            if view[i + j] != nview[j] {
+                                ok = false;
+                                j = ndl.len;
+                            } else {
+                                j = j + 1;
+                            };
+                        }
+                        if ok {
+                            return i as i64;
+                        };
+                    };
+                    i = i + 1;
+                }
+            };
+            if m3 != 0 {
+                let i: u64 = (wi + 3) * 8;
+                        if i < from {
+                            i = from;
+                        };
+                let end: u64 = (wi + 3) * 8 + 8;
+                if end > last + 1 {
+                    end = last + 1;
+                };
+                while i < end {
+                    if view[i] == first {
+                        let j: u64 = 1;
+                        let ok: bool = true;
+                        while j < ndl.len {
+                            if view[i + j] != nview[j] {
+                                ok = false;
+                                j = ndl.len;
+                            } else {
+                                j = j + 1;
+                            };
+                        }
+                        if ok {
+                            return i as i64;
+                        };
+                    };
+                    i = i + 1;
+                }
+            };
+        };
+        wi = wi + 4;
+    }
     while wi < words {
         let v = w[wi] ^ bcast;
         let m = (v - ones) & (0 - v - 1) & hi;
@@ -22302,6 +22551,21 @@ mod tests {
         assert!(sla.contains("return rsa_memchr(s, nview[0] as u64, from);"), "{sla}");
         assert!(sla.contains("let __s09_part_idx = rsa_str_index_of(__s09_part_src, __s09_part_sep, __s09_part_start);"), "{sla}");
         assert!(!sla.contains("__s09_part_bcast"), "{sla}");
+    }
+
+    #[test]
+    fn emits_contains_index_of_unroll4_51972() {
+        // muse 51972: contains/index_of word loops unrolled
+        // four-wide with stored masks; remainder keeps the
+        // single-word loop and byte tail. Both helpers are
+        // emitted once (no per-site inline expansion).
+        let sla = emit(
+            "fn main() -> i32 { let s = format!(\"a::b::c\"); for part in s.split(\"::\") { if part.contains(\"bb\") { println!(\"{}\", part); } } return 0; }",
+        );
+        assert_eq!(sla.matches("while wi + 4 <= words {").count(), 3, "{sla}");
+        assert_eq!(sla.matches("if (m0 | m1 | m2 | m3) != 0 {").count(), 2, "{sla}");
+        assert_eq!(sla.matches("let m3 = (v3 - ones) & (0 - v3 - 1) & hi;").count(), 2, "{sla}");
+        assert_eq!(sla.matches("while wi < words {").count(), 3, "{sla}");
     }
 
     #[test]

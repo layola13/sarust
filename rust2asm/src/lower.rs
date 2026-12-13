@@ -7031,6 +7031,12 @@ struct SpanMergeCtx {
 /// `&mut`, field/index/deref assign root).
 struct FnAliasFacts {
     fold_src: HashMap<String, String>,
+    /// Folded bindings whose whole-text copy is elided
+    /// (muse 52058, see `collect_alias_facts`): the `let`
+    /// aliases the source text and the one split loop over
+    /// it runs a fold-aware contains, so no folded buffer
+    /// is materialised.
+    fold_elide: HashSet<String>,
     zero_init: HashSet<String>,
     bind_count: HashMap<String, usize>,
     assign_count: HashMap<String, usize>,
@@ -7260,6 +7266,480 @@ impl AliasScan {
     }
 }
 
+
+/// Count `Path(name)` uses in `stmts` (muse 52058 fold
+/// elision proof). Borrow releases do not count: they name
+/// the binding, not a value use.
+fn fold_count_path_stmts(stmts: &[Stmt], name: &str) -> usize {
+    fn expr(e: &Expr, name: &str) -> usize {
+        match e {
+            Expr::Path(n) => usize::from(n == name),
+            Expr::Call { func, args, .. } => {
+                expr(func, name) + args.iter().map(|a| expr(a, name)).sum::<usize>()
+            }
+            Expr::MethodCall { recv, args, .. } => {
+                expr(recv, name) + args.iter().map(|a| expr(a, name)).sum::<usize>()
+            }
+            Expr::Field { recv, .. } => expr(recv, name),
+            Expr::Index { recv, idx } => expr(recv, name) + expr(idx, name),
+            Expr::Ref { inner, .. } => expr(inner, name),
+            Expr::Deref(x) | Expr::Unary(_, x) | Expr::Cast(x, _) | Expr::Try(x) => {
+                expr(x, name)
+            }
+            Expr::Binary(_, a, b) | Expr::Range(a, b) => expr(a, name) + expr(b, name),
+            Expr::Block(ss) | Expr::Loop(ss) => fold_count_path_stmts(ss, name),
+            Expr::If { cond, then, els } => {
+                expr(cond, name)
+                    + fold_count_path_stmts(then, name)
+                    + els.as_ref().map_or(0, |el| expr(el, name))
+            }
+            Expr::While { cond, body } => {
+                expr(cond, name) + fold_count_path_stmts(body, name)
+            }
+            Expr::For { iter, body, .. } => {
+                expr(iter, name) + fold_count_path_stmts(body, name)
+            }
+            Expr::Match { scrutinee, arms } => {
+                expr(scrutinee, name)
+                    + arms
+                        .iter()
+                        .map(|arm| {
+                            fold_count_path_stmts(&arm.stmts, name)
+                                + arm.tail.as_ref().map_or(0, |t| expr(t, name))
+                        })
+                        .sum::<usize>()
+            }
+            Expr::StructLit { fields, .. } => {
+                fields.iter().map(|(_, f)| expr(f, name)).sum()
+            }
+            Expr::BuiltinPrint { args, .. } => {
+                args.iter().map(|a| expr(a, name)).sum()
+            }
+            Expr::Tuple(es) | Expr::Array(es) => es.iter().map(|x| expr(x, name)).sum(),
+            _ => 0,
+        }
+    }
+    stmts
+        .iter()
+        .map(|st| match st {
+            Stmt::Let { init, .. } => init.as_ref().map_or(0, |e| expr(e, name)),
+            Stmt::Return(e) => e.as_ref().map_or(0, |e| expr(e, name)),
+            Stmt::Expr(e) => expr(e, name),
+            Stmt::Assign { target, value } => {
+                let t = match target {
+                    AssignTarget::Path(_) => 0,
+                    AssignTarget::Field { recv, .. } => expr(recv, name),
+                    AssignTarget::Index { recv, idx } => expr(recv, name) + expr(idx, name),
+                    AssignTarget::Deref(x) => expr(x, name),
+                };
+                t + expr(value, name)
+            }
+            Stmt::Break | Stmt::Continue | Stmt::Release(_) => 0,
+        })
+        .sum()
+}
+
+/// The `(mutable, annotated)` of the `let name` binding in
+/// `stmts`, if any (muse 52058).
+fn fold_let_meta(stmts: &[Stmt], name: &str) -> Option<(bool, bool)> {
+    fn expr(e: &Expr, name: &str) -> Option<(bool, bool)> {
+        match e {
+            Expr::Block(ss) | Expr::Loop(ss) => fold_let_meta(ss, name),
+            Expr::If { then, els, .. } => fold_let_meta(then, name)
+                .or_else(|| els.as_ref().and_then(|el| expr(el, name))),
+            Expr::While { body, .. } => fold_let_meta(body, name),
+            Expr::For { body, .. } => fold_let_meta(body, name),
+            Expr::Match { arms, .. } => arms.iter().find_map(|arm| {
+                fold_let_meta(&arm.stmts, name)
+                    .or_else(|| arm.tail.as_ref().and_then(|t| expr(t, name)))
+            }),
+            _ => None,
+        }
+    }
+    for st in stmts {
+        let found = match st {
+            Stmt::Let {
+                name: n,
+                mutable,
+                ty,
+                init,
+            } => {
+                if n == name {
+                    Some((*mutable, ty.is_some()))
+                } else {
+                    init.as_ref().and_then(|e| expr(e, name))
+                }
+            }
+            Stmt::Return(e) => e.as_ref().and_then(|e| expr(e, name)),
+            Stmt::Expr(e) => expr(e, name),
+            Stmt::Assign { value, .. } => expr(value, name),
+            _ => None,
+        };
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
+/// Every `for var in folded.split_terminator(sep)` loop in
+/// `stmts` as `(var, sep_byte, body)` (muse 52058); a
+/// separator that is not a single byte yields no entry, so
+/// such a use keeps the folded copy.
+fn fold_split_loops<'a>(
+    stmts: &'a [Stmt],
+    folded: &str,
+    out: &mut Vec<(&'a str, u8, &'a [Stmt])>,
+) {
+    fn expr<'a>(
+        e: &'a Expr,
+        folded: &str,
+        out: &mut Vec<(&'a str, u8, &'a [Stmt])>,
+    ) {
+        match e {
+            Expr::For { var, iter, body } => {
+                if let Expr::MethodCall { recv, name, args } = iter.as_ref() {
+                    let recv_is_folded = match recv.as_ref() {
+                        Expr::Path(n) => n == folded,
+                        Expr::Ref {
+                            mutable: false,
+                            inner,
+                        } => alias_path(inner) == Some(folded),
+                        _ => false,
+                    };
+                    if name == "split_terminator" && args.len() == 1 && recv_is_folded {
+                        if let Some(b) = split_sep_byte(&args[0]) {
+                            out.push((var.as_str(), b, body.as_slice()));
+                        }
+                    }
+                }
+                expr(iter, folded, out);
+                fold_split_loops(body, folded, out);
+            }
+            Expr::Call { func, args, .. } => {
+                expr(func, folded, out);
+                for a in args {
+                    expr(a, folded, out);
+                }
+            }
+            Expr::MethodCall { recv, args, .. } => {
+                expr(recv, folded, out);
+                for a in args {
+                    expr(a, folded, out);
+                }
+            }
+            Expr::Field { recv, .. } => expr(recv, folded, out),
+            Expr::Index { recv, idx } => {
+                expr(recv, folded, out);
+                expr(idx, folded, out);
+            }
+            Expr::Ref { inner, .. } => expr(inner, folded, out),
+            Expr::Deref(x) | Expr::Unary(_, x) | Expr::Cast(x, _) | Expr::Try(x) => {
+                expr(x, folded, out)
+            }
+            Expr::Binary(_, a, b) | Expr::Range(a, b) => {
+                expr(a, folded, out);
+                expr(b, folded, out);
+            }
+            Expr::Block(ss) | Expr::Loop(ss) => fold_split_loops(ss, folded, out),
+            Expr::If { cond, then, els } => {
+                expr(cond, folded, out);
+                fold_split_loops(then, folded, out);
+                if let Some(el) = els {
+                    expr(el, folded, out);
+                }
+            }
+            Expr::While { cond, body } => {
+                expr(cond, folded, out);
+                fold_split_loops(body, folded, out);
+            }
+            Expr::Match { scrutinee, arms } => {
+                expr(scrutinee, folded, out);
+                for arm in arms {
+                    fold_split_loops(&arm.stmts, folded, out);
+                    if let Some(t) = &arm.tail {
+                        expr(t, folded, out);
+                    }
+                }
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, f) in fields {
+                    expr(f, folded, out);
+                }
+            }
+            Expr::BuiltinPrint { args, .. } => {
+                for a in args {
+                    expr(a, folded, out);
+                }
+            }
+            Expr::Tuple(es) | Expr::Array(es) => {
+                for x in es {
+                    expr(x, folded, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    for st in stmts {
+        match st {
+            Stmt::Let { init, .. } => {
+                if let Some(e) = init {
+                    expr(e, folded, out);
+                }
+            }
+            Stmt::Return(e) => {
+                if let Some(e) = e {
+                    expr(e, folded, out);
+                }
+            }
+            Stmt::Expr(e) => expr(e, folded, out),
+            Stmt::Assign { target, value } => {
+                match target {
+                    AssignTarget::Field { recv, .. } => expr(recv, folded, out),
+                    AssignTarget::Index { recv, idx } => {
+                        expr(recv, folded, out);
+                        expr(idx, folded, out);
+                    }
+                    AssignTarget::Deref(x) => expr(x, folded, out),
+                    AssignTarget::Path(_) => {}
+                }
+                expr(value, folded, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether every use of the split part `var` in `body` is
+/// fold-invariant (muse 52058): `.len()` / `.is_empty()`
+/// (folding preserves length) or `.contains(needle)` with
+/// a literal or untouched `&str`-parameter needle (the
+/// fused scan then matches folded bytes against the needle
+/// verbatim). Any other use -- printing the part, slicing
+/// it, rebinding it -- keeps the folded copy, because the
+/// elided loop's part is the original-case line.
+fn fold_var_uses_ok(
+    body: &[Stmt],
+    var: &str,
+    str_params: &HashSet<String>,
+    mutated: &HashSet<String>,
+) -> bool {
+    fn expr(
+        e: &Expr,
+        var: &str,
+        str_params: &HashSet<String>,
+        mutated: &HashSet<String>,
+    ) -> bool {
+        match e {
+            Expr::Path(n) => n != var,
+            Expr::MethodCall { recv, name, args } => {
+                if alias_path(recv) == Some(var) {
+                    match name.as_str() {
+                        "len" | "is_empty" => args.is_empty(),
+                        "contains" => {
+                            args.len() == 1
+                                && match &args[0] {
+                                    Expr::Str(_) => true,
+                                    Expr::Path(n) => {
+                                        n != var
+                                            && str_params.contains(n)
+                                            && !mutated.contains(n)
+                                    }
+                                    _ => false,
+                                }
+                        }
+                        _ => false,
+                    }
+                } else {
+                    expr(recv, var, str_params, mutated)
+                        && args
+                            .iter()
+                            .all(|a| expr(a, var, str_params, mutated))
+                }
+            }
+            Expr::Call { func, args, .. } => {
+                expr(func, var, str_params, mutated)
+                    && args.iter().all(|a| expr(a, var, str_params, mutated))
+            }
+            Expr::Field { recv, .. } => expr(recv, var, str_params, mutated),
+            Expr::Index { recv, idx } => {
+                expr(recv, var, str_params, mutated)
+                    && expr(idx, var, str_params, mutated)
+            }
+            Expr::Ref { inner, .. } => expr(inner, var, str_params, mutated),
+            Expr::Deref(x) | Expr::Unary(_, x) | Expr::Cast(x, _) | Expr::Try(x) => {
+                expr(x, var, str_params, mutated)
+            }
+            Expr::Binary(_, a, b) | Expr::Range(a, b) => {
+                expr(a, var, str_params, mutated) && expr(b, var, str_params, mutated)
+            }
+            Expr::Block(ss) | Expr::Loop(ss) => {
+                fold_var_uses_ok(ss, var, str_params, mutated)
+            }
+            Expr::If { cond, then, els } => {
+                expr(cond, var, str_params, mutated)
+                    && fold_var_uses_ok(then, var, str_params, mutated)
+                    && els
+                        .as_ref()
+                        .map_or(true, |el| expr(el, var, str_params, mutated))
+            }
+            Expr::While { cond, body } => {
+                expr(cond, var, str_params, mutated)
+                    && fold_var_uses_ok(body, var, str_params, mutated)
+            }
+            Expr::For {
+                var: v,
+                iter,
+                body,
+            } => {
+                v != var
+                    && expr(iter, var, str_params, mutated)
+                    && fold_var_uses_ok(body, var, str_params, mutated)
+            }
+            Expr::Match { scrutinee, arms } => {
+                expr(scrutinee, var, str_params, mutated)
+                    && arms.iter().all(|arm| {
+                        !matches!(&arm.pattern, Pattern::Variant { bindings, .. } if bindings.iter().any(|b| b == var))
+                            && fold_var_uses_ok(&arm.stmts, var, str_params, mutated)
+                            && arm
+                                .tail
+                                .as_ref()
+                                .map_or(true, |t| expr(t, var, str_params, mutated))
+                    })
+            }
+            Expr::StructLit { fields, .. } => fields
+                .iter()
+                .all(|(_, f)| expr(f, var, str_params, mutated)),
+            Expr::BuiltinPrint { args, .. } => args
+                .iter()
+                .all(|a| expr(a, var, str_params, mutated)),
+            Expr::Tuple(es) | Expr::Array(es) => es
+                .iter()
+                .all(|x| expr(x, var, str_params, mutated)),
+            _ => true,
+        }
+    }
+    body.iter().all(|st| match st {
+        Stmt::Let { name, init, .. } => {
+            name != var
+                && init
+                    .as_ref()
+                    .map_or(true, |e| expr(e, var, str_params, mutated))
+        }
+        Stmt::Return(e) => e
+            .as_ref()
+            .map_or(true, |e| expr(e, var, str_params, mutated)),
+        Stmt::Expr(e) => expr(e, var, str_params, mutated),
+        Stmt::Assign { target, value } => {
+            let tok = match target {
+                AssignTarget::Path(n) => n != var,
+                AssignTarget::Field { recv, .. } => {
+                    expr_root_name(recv).as_deref() != Some(var)
+                        && expr(recv, var, str_params, mutated)
+                }
+                AssignTarget::Index { recv, idx } => {
+                    expr_root_name(recv).as_deref() != Some(var)
+                        && expr(recv, var, str_params, mutated)
+                        && expr(idx, var, str_params, mutated)
+                }
+                AssignTarget::Deref(x) => {
+                    expr_root_name(x).as_deref() != Some(var)
+                        && expr(x, var, str_params, mutated)
+                }
+            };
+            tok && expr(value, var, str_params, mutated)
+        }
+        Stmt::Break | Stmt::Continue | Stmt::Release(_) => true,
+    })
+}
+
+/// Whether every use of the fold source `src` in `stmts`
+/// is a read that keeps its buffer alive and unmutated
+/// (muse 52058): a read-only method receiver, an index
+/// (slice) receiver, or a shared borrow. Moving `src`
+/// into a call or returning it could free or mutate the
+/// buffer the elided `folded` alias points into, so any
+/// other use keeps the copy. (`fold_src` already proves
+/// `src` is never assigned or mutably touched.)
+fn fold_src_uses_ok(stmts: &[Stmt], src: &str) -> bool {
+    fn expr(e: &Expr, src: &str) -> bool {
+        match e {
+            Expr::Path(n) => n != src,
+            Expr::MethodCall { recv, name, args } => {
+                if alias_path(recv) == Some(src) {
+                    matches!(
+                        name.as_str(),
+                        "len"
+                            | "is_empty"
+                            | "contains"
+                            | "to_ascii_lowercase"
+                            | "split"
+                            | "split_terminator"
+                            | "trim"
+                            | "chars"
+                    ) && args.iter().all(|a| expr(a, src))
+                } else {
+                    expr(recv, src) && args.iter().all(|a| expr(a, src))
+                }
+            }
+            Expr::Index { recv, idx } => {
+                (alias_path(recv) == Some(src) || expr(recv, src)) && expr(idx, src)
+            }
+            Expr::Ref {
+                mutable: false,
+                inner,
+            } if alias_path(inner) == Some(src) => true,
+            Expr::Call { func, args, .. } => {
+                expr(func, src) && args.iter().all(|a| expr(a, src))
+            }
+            Expr::Field { recv, .. } => expr(recv, src),
+            Expr::Ref { inner, .. } => expr(inner, src),
+            Expr::Deref(x) | Expr::Unary(_, x) | Expr::Cast(x, _) | Expr::Try(x) => {
+                expr(x, src)
+            }
+            Expr::Binary(_, a, b) | Expr::Range(a, b) => expr(a, src) && expr(b, src),
+            Expr::Block(ss) | Expr::Loop(ss) => fold_src_uses_ok(ss, src),
+            Expr::If { cond, then, els } => {
+                expr(cond, src)
+                    && fold_src_uses_ok(then, src)
+                    && els.as_ref().map_or(true, |el| expr(el, src))
+            }
+            Expr::While { cond, body } => expr(cond, src) && fold_src_uses_ok(body, src),
+            Expr::For { iter, body, .. } => {
+                expr(iter, src) && fold_src_uses_ok(body, src)
+            }
+            Expr::Match { scrutinee, arms } => {
+                expr(scrutinee, src)
+                    && arms.iter().all(|arm| {
+                        fold_src_uses_ok(&arm.stmts, src)
+                            && arm.tail.as_ref().map_or(true, |t| expr(t, src))
+                    })
+            }
+            Expr::StructLit { fields, .. } => {
+                fields.iter().all(|(_, f)| expr(f, src))
+            }
+            Expr::BuiltinPrint { args, .. } => args.iter().all(|a| expr(a, src)),
+            Expr::Tuple(es) | Expr::Array(es) => es.iter().all(|x| expr(x, src)),
+            _ => true,
+        }
+    }
+    stmts.iter().all(|st| match st {
+        Stmt::Let { init, .. } => init.as_ref().map_or(true, |e| expr(e, src)),
+        Stmt::Return(e) => e.as_ref().map_or(true, |e| expr(e, src)),
+        Stmt::Expr(e) => expr(e, src),
+        Stmt::Assign { target, value } => {
+            let tok = match target {
+                AssignTarget::Path(_) => true,
+                AssignTarget::Field { recv, .. } => expr(recv, src),
+                AssignTarget::Index { recv, idx } => expr(recv, src) && expr(idx, src),
+                AssignTarget::Deref(x) => expr(x, src),
+            };
+            tok && expr(value, src)
+        }
+        Stmt::Break | Stmt::Continue | Stmt::Release(_) => true,
+    })
+}
+
 fn collect_alias_facts(f: &FnItem) -> FnAliasFacts {
     let mut scan = AliasScan {
         bind_count: HashMap::new(),
@@ -7303,8 +7783,79 @@ fn collect_alias_facts(f: &FnItem) -> FnAliasFacts {
             }
         }
     }
+    // Muse 52058: fold-copy elision. `let folded =
+    // text.to_ascii_lowercase()` materialises a whole-text
+    // copy (probe: 100MB fold stage ~0.20s of the -i scan);
+    // when the folded value's only use is one
+    // `split_terminator` loop on a non-alphabetic separator
+    // byte (so the split points are the source's)
+    // and every part use is fold-invariant (len / contains,
+    // see `fold_var_uses_ok`), the copy is unobservable:
+    // the let aliases the source and the fused contains
+    // matches folded bytes against the needle verbatim.
+    // Every other shape keeps `rsa_str_ascii_lower`.
+    let str_params: HashSet<String> = f
+        .params
+        .iter()
+        .filter(|p| norm_ty(&p.ty) == "&str")
+        .map(|p| p.name.clone())
+        .collect();
+    let mut fold_elide = HashSet::new();
+    for (folded, src) in &fold_src {
+        if fold_let_meta(&f.body, folded) != Some((false, false))
+            || fold_count_path_stmts(&f.body, folded) != 1
+            || !fold_src_uses_ok(&f.body, src)
+        {
+            continue;
+        }
+        // The let init must be the bare fold call the
+        // elision in `lower_stmt` rewrites (no cast wrap).
+        let bare = scan.lets.iter().any(|(name, init)| {
+            name == folded
+                && matches!(init, Expr::MethodCall { name: m, args, .. }
+                    if m == "to_ascii_lowercase" && args.is_empty())
+        });
+        if !bare {
+            continue;
+        }
+        let mut loops = Vec::new();
+        fold_split_loops(&f.body, folded, &mut loops);
+        if loops.len() != 1 {
+            continue;
+        }
+        let (var, sep, body) = loops[0];
+        // The separator must be non-alphabetic: only then
+        // does `fold(x) == sep` hold exactly for `x == sep`
+        // (a lowercase sep also splits at its uppercase
+        // twin in the folded text; an uppercase sep never
+        // splits there).
+        if (65..=90).contains(&sep) || (97..=122).contains(&sep) || var == folded || var == src {
+            continue;
+        }
+        let mut bscan = AliasScan {
+            bind_count: HashMap::new(),
+            assign_count: HashMap::new(),
+            touched: HashSet::new(),
+            mut_touched: HashSet::new(),
+            lets: Vec::new(),
+            has_exit: false,
+        };
+        bscan.stmts(body);
+        let mut mutated: HashSet<String> = bscan.touched.clone();
+        mutated.extend(bscan.bind_count.keys().cloned());
+        if mutated.contains(var)
+            || mutated.contains(folded.as_str())
+            || mutated.contains(src.as_str())
+        {
+            continue;
+        }
+        if fold_var_uses_ok(body, var, &str_params, &mutated) {
+            fold_elide.insert(folded.clone());
+        }
+    }
     FnAliasFacts {
         fold_src,
+        fold_elide,
         zero_init,
         bind_count: scan.bind_count,
         assign_count: scan.assign_count,
@@ -16523,6 +17074,51 @@ fn lower_stmt(
                     ));
                 }
             }
+            // Muse 52058: fold-copy elision (proof in
+            // `collect_alias_facts`). The folded binding
+            // aliases the source text; its one split loop
+            // runs fold-aware, so no whole-text folded
+            // buffer is materialised. Unproven shapes fall
+            // through to the `rsa_str_ascii_lower` copy.
+            if ty.is_none() && !mutable {
+                if let Expr::MethodCall {
+                    recv,
+                    name: mname,
+                    args,
+                } = init
+                {
+                    let elide = mname == "to_ascii_lowercase"
+                        && args.is_empty()
+                        && cx
+                            .alias_facts
+                            .borrow()
+                            .last()
+                            .is_some_and(|f| f.fold_elide.contains(name));
+                    if elide {
+                        let recv_kind =
+                            expr_str_kind(recv, local_strs, cur, cx).ok_or_else(|| {
+                                RsaError::lower(format!(
+                                    "in fn '{fname}': `.to_ascii_lowercase()` receiver has no proven string type (bind it from a string literal, `format!`, or an annotated `String` first)"
+                                ))
+                            })?;
+                        let view = str_view_expr(
+                            recv,
+                            recv_kind,
+                            ".to_ascii_lowercase()",
+                            in_main,
+                            fname,
+                            ret_ty,
+                            cur,
+                            locals,
+                            local_strs,
+                            cx,
+                        )?;
+                        return Ok(format!(
+                            "{pad}let {name}: Str = Str {{ ptr: ({view}).ptr, len: ({view}).len }};\n"
+                        ));
+                    }
+                }
+            }
             let mut s = format!("{pad}let {name}");
             if let Some(t) = ty {
                 s.push_str(": ");
@@ -17537,6 +18133,21 @@ fn lower_for_split_terminator(
     } else {
         Vec::new()
     };
+    // Muse 52058: this loop is the proven sole use of an
+    // elided fold (see `collect_alias_facts`), so the
+    // receiver is the original-case source text and the
+    // fused contains must match folded bytes against the
+    // needle verbatim: a needle byte `b` matches a source
+    // byte `x` iff `fold(x) == b` (so an uppercase needle
+    // byte never matches, exactly as on the folded text).
+    let fold_aware = sep_byte
+        .is_some_and(|b| !(65..=90).contains(&b) && !(97..=122).contains(&b))
+        && recv_name.is_some_and(|rn| {
+            cx.alias_facts
+                .borrow()
+                .last()
+                .is_some_and(|f| f.fold_elide.contains(rn))
+        });
     let mut names: Vec<String> = Vec::new();
     let alloc = |suffix: &str, names: &mut Vec<String>| -> String {
         let mut name = format!("__s09_{var}_{suffix}{seq_suffix}");
@@ -17577,7 +18188,7 @@ fn lower_for_split_terminator(
         let mut set = Vec::new();
         for suffix in [
             "ndl", "nview", "nfirst", "nbcast", "hit", "hlast", "hwi", "hv", "hm", "hii",
-            "hiend", "hj", "hok",
+            "hiend", "hj", "hok", "nbcast2", "hv2",
         ] {
             set.push(alloc(&format!("{suffix}{ks}"), &mut names));
         }
@@ -17590,6 +18201,29 @@ fn lower_for_split_terminator(
     let mok_n = alloc("mok", &mut names);
     let mhlast_n = alloc("mhlast", &mut names);
     let mj_n = alloc("mj", &mut names);
+    // Muse 52058: first-byte / verify-byte match conditions,
+    // fold-aware only for an elided fold; otherwise the
+    // emitted text is byte-identical to the plain form.
+    let first_eq = |idx: &str, nfirst: &str| -> String {
+        if fold_aware {
+            // An uppercase needle byte never matches: the
+            // folded byte is never A-Z.
+            format!(
+                "(!({nfirst} >= 65 && {nfirst} <= 90) && ({view_n}[{idx}] as u64 == {nfirst} || ({view_n}[{idx}] >= 65 && {view_n}[{idx}] <= 90 && {view_n}[{idx}] as u64 + 32 == {nfirst})))"
+            )
+        } else {
+            format!("{view_n}[{idx}] as u64 == {nfirst}")
+        }
+    };
+    let verify_neq = |idx: &str, hj: &str, nview: &str| -> String {
+        if fold_aware {
+            format!(
+                "(({nview}[{hj}] >= 65 && {nview}[{hj}] <= 90) || ({view_n}[{idx} + {hj}] != {nview}[{hj}] && !({view_n}[{idx} + {hj}] >= 65 && {view_n}[{idx} + {hj}] <= 90 && {view_n}[{idx} + {hj}] as u64 + 32 == {nview}[{hj}] as u64)))"
+            )
+        } else {
+            format!("{view_n}[{idx} + {hj}] != {nview}[{hj}]")
+        }
+    };
     // Bind by field copy, not by value (same UseAfterMove reason
     // as the split arm's src binding).
     let mut s = format!(
@@ -17610,7 +18244,8 @@ fn lower_for_split_terminator(
         ));
     }
     for (key, set) in &needle_names {
-        let (ndl_n, nview_n, nfirst_n, nbcast_n) = (&set[0], &set[1], &set[2], &set[3]);
+        let (ndl_n, nview_n, nfirst_n, nbcast_n, nbcast2_n) =
+            (&set[0], &set[1], &set[2], &set[3], &set[13]);
         let view_expr = match key {
             FusedNeedleKey::Lit(lit) => str_view_of(&format!("\"{lit}\"")),
             FusedNeedleKey::Path(n) => format!("Str {{ ptr: {n}.ptr, len: {n}.len }}"),
@@ -17626,6 +18261,19 @@ fn lower_for_split_terminator(
         s.push_str(&format!(
             "{pad}let {nbcast_n}: u64 = {nfirst_n} * {ones_n};\n"
         ));
+        if fold_aware {
+            // Muse 52058: second candidate broadcast for the
+            // uppercase twin of a lowercase needle first byte
+            // (the only source bytes besides the byte itself
+            // that fold onto it); any other first byte keeps
+            // the duplicate mask, and the byte check rejects.
+            s.push_str(&format!(
+                "{pad}let {nbcast2_n}: u64 = {nbcast_n};\n"
+            ));
+            s.push_str(&format!(
+                "{pad}if {nfirst_n} >= 97 && {nfirst_n} <= 122 {{ {nbcast2_n} = ({nfirst_n} - 32) * {ones_n}; }};\n"
+            ));
+        }
     }
     if merged {
         // Candidate verification may read past the part end
@@ -17666,8 +18314,9 @@ fn lower_for_split_terminator(
         let set = &needle_names[0].1;
         let (ndl_n, nview_n, nfirst_n, nbcast_n, hit_n) =
             (&set[0], &set[1], &set[2], &set[3], &set[4]);
-        let (hv_n, hm_n, hii_n, hiend_n, hj_n, hok_n) =
-            (&set[7], &set[8], &set[9], &set[10], &set[11], &set[12]);
+        let (hv_n, hm_n, hii_n, hiend_n, hj_n, hok_n, nbcast2_n, hv2_n) = (
+            &set[7], &set[8], &set[9], &set[10], &set[11], &set[12], &set[13], &set[14],
+        );
         s.push_str(&format!("{pad}    let {idx_n}: i64 = -1 as i64;\n"));
         s.push_str(&format!("{pad}    let {hit_n}: u64 = 0;\n"));
         s.push_str(&format!(
@@ -17702,9 +18351,18 @@ fn lower_for_split_terminator(
         s.push_str(&format!(
             "{pad}            let {hv_n} = {w_n}[{wi_n}] ^ {nbcast_n};\n"
         ));
-        s.push_str(&format!(
-            "{pad}            let {hm_n} = ({hv_n} - {ones_n}) & (0 - {hv_n} - 1) & {hi_n};\n"
-        ));
+        if fold_aware {
+            s.push_str(&format!(
+                "{pad}            let {hv2_n} = {w_n}[{wi_n}] ^ {nbcast2_n};\n"
+            ));
+            s.push_str(&format!(
+                "{pad}            let {hm_n} = (({hv_n} - {ones_n}) & (0 - {hv_n} - 1) & {hi_n}) | (({hv2_n} - {ones_n}) & (0 - {hv2_n} - 1) & {hi_n});\n"
+            ));
+        } else {
+            s.push_str(&format!(
+                "{pad}            let {hm_n} = ({hv_n} - {ones_n}) & (0 - {hv_n} - 1) & {hi_n};\n"
+            ));
+        }
         s.push_str(&format!("{pad}            if {hm_n} != 0 {{\n"));
         s.push_str(&format!("{pad}                let {hii_n}: u64 = {wi_n} * 8;\n"));
         s.push_str(&format!(
@@ -17720,7 +18378,7 @@ fn lower_for_split_terminator(
             "{pad}                while {hii_n} < {hiend_n} && {hit_n} == 0 {{\n"
         ));
         s.push_str(&format!(
-            "{pad}                    if {view_n}[{hii_n}] as u64 == {nfirst_n} && {hii_n} <= {mhlast_n} {{\n"
+            "{pad}                    if {} && {hii_n} <= {mhlast_n} {{\n", first_eq(hii_n, nfirst_n)
         ));
         s.push_str(&format!("{pad}                        let {hj_n}: u64 = 1;\n"));
         s.push_str(&format!("{pad}                        let {hok_n}: bool = true;\n"));
@@ -17728,7 +18386,7 @@ fn lower_for_split_terminator(
             "{pad}                        while {hj_n} < {ndl_n}.len {{\n"
         ));
         s.push_str(&format!(
-            "{pad}                            if {view_n}[{hii_n} + {hj_n}] != {nview_n}[{hj_n}] {{ {hok_n} = false; {hj_n} = {ndl_n}.len; }} else {{ {hj_n} = {hj_n} + 1; }};\n"
+            "{pad}                            if {} {{ {hok_n} = false; {hj_n} = {ndl_n}.len; }} else {{ {hj_n} = {hj_n} + 1; }};\n", verify_neq(hii_n, hj_n, nview_n)
         ));
         s.push_str(&format!("{pad}                        }}\n"));
         s.push_str(&format!(
@@ -17752,7 +18410,7 @@ fn lower_for_split_terminator(
         s.push_str(&format!("{pad}            if {view_n}[{i_n}] == {byte} {{\n"));
         s.push_str(&format!("{pad}                {idx_n} = {i_n} as i64;\n"));
         s.push_str(&format!(
-            "{pad}            }} else if {mok_n} == 1 && {hit_n} == 0 && {view_n}[{i_n}] as u64 == {nfirst_n} && {i_n} <= {mhlast_n} {{\n"
+            "{pad}            }} else if {mok_n} == 1 && {hit_n} == 0 && {} && {i_n} <= {mhlast_n} {{\n", first_eq(&i_n, nfirst_n)
         ));
         s.push_str(&format!("{pad}                let {hj_n}: u64 = 1;\n"));
         s.push_str(&format!("{pad}                let {hok_n}: bool = true;\n"));
@@ -17760,7 +18418,7 @@ fn lower_for_split_terminator(
             "{pad}                while {hj_n} < {ndl_n}.len {{\n"
         ));
         s.push_str(&format!(
-            "{pad}                    if {view_n}[{i_n} + {hj_n}] != {nview_n}[{hj_n}] {{ {hok_n} = false; {hj_n} = {ndl_n}.len; }} else {{ {hj_n} = {hj_n} + 1; }};\n"
+            "{pad}                    if {} {{ {hok_n} = false; {hj_n} = {ndl_n}.len; }} else {{ {hj_n} = {hj_n} + 1; }};\n", verify_neq(&i_n, hj_n, nview_n)
         ));
         s.push_str(&format!("{pad}                }}\n"));
         s.push_str(&format!(
@@ -17845,8 +18503,9 @@ fn lower_for_split_terminator(
     for (_, set) in &needle_names {
         let (ndl_n, nview_n, nfirst_n, nbcast_n, hit_n) =
             (&set[0], &set[1], &set[2], &set[3], &set[4]);
-        let (hlast_n, hwi_n, hv_n, hm_n, hii_n, hiend_n, hj_n, hok_n) = (
+        let (hlast_n, hwi_n, hv_n, hm_n, hii_n, hiend_n, hj_n, hok_n, nbcast2_n, hv2_n) = (
             &set[5], &set[6], &set[7], &set[8], &set[9], &set[10], &set[11], &set[12],
+            &set[13], &set[14],
         );
         s.push_str(&format!("{pad}    let {hit_n}: u64 = 0;\n"));
         s.push_str(&format!("{pad}    if {ndl_n}.len == 0 {{ {hit_n} = 1; }};\n"));
@@ -17869,9 +18528,18 @@ fn lower_for_split_terminator(
         s.push_str(&format!(
             "{pad}            let {hv_n} = {w_n}[{hwi_n}] ^ {nbcast_n};\n"
         ));
-        s.push_str(&format!(
-            "{pad}            let {hm_n} = ({hv_n} - {ones_n}) & (0 - {hv_n} - 1) & {hi_n};\n"
-        ));
+        if fold_aware {
+            s.push_str(&format!(
+                "{pad}            let {hv2_n} = {w_n}[{hwi_n}] ^ {nbcast2_n};\n"
+            ));
+            s.push_str(&format!(
+                "{pad}            let {hm_n} = (({hv_n} - {ones_n}) & (0 - {hv_n} - 1) & {hi_n}) | (({hv2_n} - {ones_n}) & (0 - {hv2_n} - 1) & {hi_n});\n"
+            ));
+        } else {
+            s.push_str(&format!(
+                "{pad}            let {hm_n} = ({hv_n} - {ones_n}) & (0 - {hv_n} - 1) & {hi_n};\n"
+            ));
+        }
         s.push_str(&format!("{pad}            if {hm_n} != 0 {{\n"));
         s.push_str(&format!("{pad}                let {hii_n}: u64 = {hwi_n} * 8;\n"));
         s.push_str(&format!(
@@ -17887,7 +18555,7 @@ fn lower_for_split_terminator(
             "{pad}                while {hii_n} < {hiend_n} && {hit_n} == 0 {{\n"
         ));
         s.push_str(&format!(
-            "{pad}                    if {view_n}[{hii_n}] as u64 == {nfirst_n} {{\n"
+            "{pad}                    if {} {{\n", first_eq(hii_n, nfirst_n)
         ));
         s.push_str(&format!("{pad}                        let {hj_n}: u64 = 1;\n"));
         s.push_str(&format!("{pad}                        let {hok_n}: bool = true;\n"));
@@ -17895,7 +18563,7 @@ fn lower_for_split_terminator(
             "{pad}                        while {hj_n} < {ndl_n}.len {{\n"
         ));
         s.push_str(&format!(
-            "{pad}                            if {view_n}[{hii_n} + {hj_n}] != {nview_n}[{hj_n}] {{ {hok_n} = false; {hj_n} = {ndl_n}.len; }} else {{ {hj_n} = {hj_n} + 1; }};\n"
+            "{pad}                            if {} {{ {hok_n} = false; {hj_n} = {ndl_n}.len; }} else {{ {hj_n} = {hj_n} + 1; }};\n", verify_neq(hii_n, hj_n, nview_n)
         ));
         s.push_str(&format!("{pad}                        }}\n"));
         s.push_str(&format!(
@@ -17918,7 +18586,7 @@ fn lower_for_split_terminator(
             "{pad}            while {hii_n} <= {hlast_n} && {hit_n} == 0 {{\n"
         ));
         s.push_str(&format!(
-            "{pad}                if {view_n}[{hii_n}] as u64 == {nfirst_n} {{\n"
+            "{pad}                if {} {{\n", first_eq(hii_n, nfirst_n)
         ));
         s.push_str(&format!("{pad}                    let {hj_n}: u64 = 1;\n"));
         s.push_str(&format!("{pad}                    let {hok_n}: bool = true;\n"));
@@ -17926,7 +18594,7 @@ fn lower_for_split_terminator(
             "{pad}                    while {hj_n} < {ndl_n}.len {{\n"
         ));
         s.push_str(&format!(
-            "{pad}                        if {view_n}[{hii_n} + {hj_n}] != {nview_n}[{hj_n}] {{ {hok_n} = false; {hj_n} = {ndl_n}.len; }} else {{ {hj_n} = {hj_n} + 1; }};\n"
+            "{pad}                        if {} {{ {hok_n} = false; {hj_n} = {ndl_n}.len; }} else {{ {hj_n} = {hj_n} + 1; }};\n", verify_neq(hii_n, hj_n, nview_n)
         ));
         s.push_str(&format!("{pad}                    }}\n"));
         s.push_str(&format!(
@@ -19880,6 +20548,68 @@ mod tests {
                 !sla.contains("rsa_buf_write_ln_span(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, oline"),
                 "{sla}"
             );
+        }
+    }
+
+    #[test]
+    fn emits_fold_copy_elision_52058() {
+        // muse 52058: the -i shape -- folded's only use is
+        // the split_terminator("\n") loop, part uses are
+        // len/contains -- elides the whole-text fold copy:
+        // the let aliases the source and the fused contains
+        // gains the uppercase-twin candidate broadcast.
+        // The span merge for oline is unchanged.
+        let sla = emit(
+            "use std::io::Write; fn scan_folded(text: String, pattern: &str) -> i64 { let folded = text.to_ascii_lowercase(); let mut hits: i64 = 0; let mut offset: usize = 0; let mut out = std::io::BufWriter::new(std::io::stdout()); for fline in folded.split_terminator(\"\\n\") { if fline.contains(pattern) { hits = hits + 1; let oline = &text[offset..offset + fline.len()]; writeln!(out, \"{}\", oline); } offset = offset + fline.len() + 1; } out.flush(); return hits; } fn main() -> i32 { return 0; }",
+        );
+        assert!(
+            sla.contains("let folded: Str = Str { ptr: (text).ptr, len: (text).len };"),
+            "{sla}"
+        );
+        assert!(!sla.contains("let folded = rsa_str_ascii_lower"), "{sla}");
+        assert!(sla.contains("__s09_fline_nbcast2"), "{sla}");
+        assert!(
+            sla.contains("rsa_buf_write_ln_span(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, oline, __s09_fline_idx"),
+            "{sla}"
+        );
+        // Plain split loop (no fold): no twin broadcast, the
+        // emitted scan is the pre-52058 form.
+        let plain = emit(
+            "fn scan(text: String, pattern: &str) -> i64 { let mut hits: i64 = 0; for line in text.split_terminator(\"\\n\") { if line.contains(pattern) { hits = hits + 1; } } return hits; } fn main() -> i32 { return 0; }",
+        );
+        assert!(!plain.contains("nbcast2"), "{plain}");
+    }
+
+    #[test]
+    fn fold_copy_elision_unproven_shapes_keep_copy_52058() {
+        // muse 52058: every unproven shape keeps the
+        // rsa_str_ascii_lower copy -- printing the part,
+        // a second folded use, an uppercase separator, a
+        // non-&str-parameter needle, and the source moved
+        // into a call after the fold.
+        let head = "use std::io::Write; fn scan_folded(text: String, pattern: &str) -> i64 { ";
+        let tail = " } fn consume(s: String) -> i64 { return s.len() as i64; } fn main() -> i32 { return 0; }";
+        let cases = [
+            // part printed: original case would leak.
+            "let folded = text.to_ascii_lowercase(); let mut out = std::io::BufWriter::new(std::io::stdout()); for fline in folded.split_terminator(\"\\n\") { if fline.contains(pattern) { writeln!(out, \"{}\", fline); } } out.flush(); return 0;",
+            // folded used again after the loop.
+            "let folded = text.to_ascii_lowercase(); let mut hits: i64 = 0; for fline in folded.split_terminator(\"\\n\") { if fline.contains(pattern) { hits = hits + 1; } } if folded.contains(pattern) { hits = hits + 1; } return hits;",
+            // uppercase separator: split points differ folded.
+            "let folded = text.to_ascii_lowercase(); let mut hits: i64 = 0; for fline in folded.split_terminator(\"A\") { if fline.contains(pattern) { hits = hits + 1; } } return hits;",
+            // lowercase separator: folded also splits at 'A'.
+            "let folded = text.to_ascii_lowercase(); let mut hits: i64 = 0; for fline in folded.split_terminator(\"a\") { if fline.contains(pattern) { hits = hits + 1; } } return hits;",
+            // needle is a local &str binding, not a &str param.
+            "let ndl: &str = pattern; let folded = text.to_ascii_lowercase(); let mut hits: i64 = 0; for fline in folded.split_terminator(\"\\n\") { if fline.contains(ndl) { hits = hits + 1; } } return hits;",
+            // source moved into a call after the fold.
+            "let folded = text.to_ascii_lowercase(); let mut hits: i64 = 0; for fline in folded.split_terminator(\"\\n\") { if fline.contains(pattern) { hits = hits + 1; } } return hits + consume(text);",
+        ];
+        for body in cases {
+            let sla = emit(&format!("{head}{body}{tail}"));
+            assert!(
+                sla.contains("let folded = rsa_str_ascii_lower"),
+                "{sla}"
+            );
+            assert!(!sla.contains("nbcast2"), "{sla}");
         }
     }
 

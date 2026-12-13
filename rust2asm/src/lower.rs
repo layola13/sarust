@@ -834,6 +834,19 @@ const INDEX_OF_HELPER: &str = r#"fn rsa_str_index_of(s: Str, ndl: Str, from: u64
 /// and `rsa_buf_write_ln` inlines that aligned path so a
 /// line costs one call and at most four views; the
 /// unaligned and short paths keep the view form. No
+/// muse 51885 span merge: a `writeln!` whose last piece is the
+/// variable of an enclosing `split_terminator("\n")` loop merges
+/// the part span with the terminator byte that already follows
+/// it in the source (proven by the loop's separator index,
+/// passed as `term`): `rsa_buf_write_ln_span` copies
+/// `s.len + 1` source bytes in one span instead of the part
+/// plus a separately stored newline -- for a 63-byte line that
+/// is one slice view instead of four (source, tail pair,
+/// newline). The final unterminated part (`term < 0`) keeps
+/// the part-plus-newline form; output bytes are identical
+/// either way. Only the unmutated loop variable of a
+/// single-byte "\n" split_terminator qualifies (see
+/// `SpanMergeCtx`); every other shape keeps `rsa_buf_write_ln`.
 /// endian assumption: a little-endian tail-merge variant
 /// measured no better than this portable form (plain
 /// high100 min/med 0.718/0.819 vs 0.668/0.819 same window). Deviations, named: only the
@@ -1134,6 +1147,86 @@ fn rsa_buf_write_b_ln(buf: &Vec<u64>, pos: &i64, cap: &i64, s: Str, b: u64) {
     dv[(*pos) as u64] = b as u8;
     dv[(*pos) as u64 + 1] = 10;
     *pos = (*pos) + 2;
+}
+fn rsa_buf_write_ln_span(buf: &Vec<u64>, pos: &i64, cap: &i64, s: Str, term: i64) {
+    if (*pos) + s.len as i64 + 1 > (*cap) {
+        if !rsa_buf_reserve(buf, pos, cap, s.len as i64 + 1) {
+            sa_io_write_all(sa_io_stdout(), s.ptr as ptr, s.len);
+            sa_io_write_all(sa_io_stdout(), STR_PTR("\n") as ptr, 1);
+            return;
+        };
+    };
+    let p: u64 = (*pos) as u64;
+    if term >= 0 {
+        let total: u64 = s.len + 1;
+        if total >= 8 {
+            if p % 8 == 0 {
+                let words: u64 = total / 8;
+                let sw: &[u64] = __slice_view(s.ptr as ptr, words);
+                let base: u64 = p / 8;
+                let i: u64 = 0;
+                while i + 4 <= words {
+                    buf[base + i] = sw[i];
+                    buf[base + i + 1] = sw[i + 1];
+                    buf[base + i + 2] = sw[i + 2];
+                    buf[base + i + 3] = sw[i + 3];
+                    i = i + 4;
+                }
+                while i < words {
+                    buf[base + i] = sw[i];
+                    i = i + 1;
+                }
+                if total % 8 != 0 {
+                    let q = &buf[0];
+                    let bp = q as u64;
+                    let tail: u64 = total - 8;
+                    let tw: &[u64] = __slice_view((s.ptr + tail) as ptr, 1);
+                    let tdw: &[u64] = __slice_view((bp + p + tail) as ptr, 1);
+                    tdw[0] = tw[0];
+                };
+                *pos = (p + total) as i64;
+                return;
+            };
+        };
+        rsa_buf_copy(buf, pos, Str { ptr: s.ptr, len: total });
+        return;
+    };
+    if s.len >= 8 {
+        if p % 8 == 0 {
+            let words: u64 = s.len / 8;
+            let sw: &[u64] = __slice_view(s.ptr as ptr, words);
+            let base: u64 = p / 8;
+            let i: u64 = 0;
+            while i + 4 <= words {
+                buf[base + i] = sw[i];
+                buf[base + i + 1] = sw[i + 1];
+                buf[base + i + 2] = sw[i + 2];
+                buf[base + i + 3] = sw[i + 3];
+                i = i + 4;
+            }
+            while i < words {
+                buf[base + i] = sw[i];
+                i = i + 1;
+            }
+            let q = &buf[0];
+            let bp = q as u64;
+            if s.len % 8 != 0 {
+                let tail: u64 = s.len - 8;
+                let tw: &[u64] = __slice_view((s.ptr + tail) as ptr, 1);
+                let tdw: &[u64] = __slice_view((bp + p + tail) as ptr, 1);
+                tdw[0] = tw[0];
+            };
+            let dv = __slice_view((bp + p + s.len) as ptr, 1);
+            dv[0] = 10;
+            *pos = (p + s.len + 1) as i64;
+            return;
+        };
+    };
+    rsa_buf_copy(buf, pos, s);
+    let q = &buf[0];
+    let dv = __slice_view((q as u64) as ptr, (*cap) as u64);
+    dv[(*pos) as u64] = 10;
+    *pos = (*pos) + 1;
 }
 "#;
 /// Direct-stdout piece helpers (muse 50531, scratch assembly
@@ -3370,6 +3463,13 @@ pub(crate) struct Cx {
     /// the precomputed hit test instead of the helper call.
     /// Interior mutability like `split_loop_seq`.
     fused_split: std::cell::RefCell<Vec<FusedSplitCtx>>,
+    /// Span-merge contexts (muse 51885): one entry per enclosing
+    /// `for part in s.split_terminator("\n")` loop whose variable
+    /// and receiver the body never touches; a `writeln!` last
+    /// piece naming the variable merges the part span with the
+    /// source terminator byte (see `rsa_buf_write_ln_span`).
+    /// Interior mutability like `fused_split`.
+    span_merge: std::cell::RefCell<Vec<SpanMergeCtx>>,
     uses_print: bool,
     uses_format: bool,
     uses_args: bool,
@@ -3554,6 +3654,7 @@ impl Cx {
         let mut cx = Cx {
             split_loop_seq: std::cell::Cell::new(0),
             fused_split: std::cell::RefCell::new(Vec::new()),
+            span_merge: std::cell::RefCell::new(Vec::new()),
             uses_print: false,
             uses_format: false,
             uses_args: false,
@@ -6636,6 +6737,15 @@ struct FusedSplitCtx {
     needles: Vec<(FusedNeedleKey, String)>,
 }
 
+/// One enclosing span-mergeable split loop (muse 51885): the
+/// loop variable and the synthetic separator-index binding
+/// (`>= 0` iff this part was terminated by the "\n" byte that
+/// follows it in the source).
+struct SpanMergeCtx {
+    var: String,
+    idx: String,
+}
+
 fn fused_needle_key(arg: &Expr) -> Option<FusedNeedleKey> {
     match arg {
         Expr::Str(s) => Some(FusedNeedleKey::Lit(s.clone())),
@@ -6657,7 +6767,7 @@ fn fused_scan_needles(
     var: &str,
     recv_name: Option<&str>,
     local_strs: &HashMap<String, StrKind>,
-) -> Vec<FusedNeedleKey> {
+) -> (Vec<FusedNeedleKey>, bool) {
     struct Scan<'a> {
         var: &'a str,
         needles: Vec<FusedNeedleKey>,
@@ -6813,11 +6923,11 @@ fn fused_scan_needles(
     };
     scan.stmts(body);
     if scan.mutated.contains(var) {
-        return Vec::new();
+        return (Vec::new(), true);
     }
     if let Some(rn) = recv_name {
         if scan.mutated.contains(rn) {
-            return Vec::new();
+            return (Vec::new(), true);
         }
     }
     scan.needles.retain(|k| match k {
@@ -6828,7 +6938,7 @@ fn fused_scan_needles(
                 && matches!(local_strs.get(n), Some(StrKind::Str))
         }
     });
-    scan.needles
+    (scan.needles, false)
 }
 
 /// Lower `e` at a Str return site as an OWNED copy (S05 fix): a view
@@ -16014,6 +16124,29 @@ fn lower_expr_stmt(
                 &args[1], kind, "write!/writeln!", in_main, fname, ret_ty, cur, locals,
                 local_strs, cx,
             )?;
+            // muse 51885: span merge -- a writeln_str piece
+            // naming the variable of an enclosing
+            // split_terminator("\n") loop copies the part plus
+            // its source terminator as one span when terminated.
+            if base_name == "writeln_str" && suffix_byte.is_none() {
+                if let Expr::Path(v) = &args[1] {
+                    let idx = {
+                        let stack = cx.span_merge.borrow();
+                        stack
+                            .iter()
+                            .rev()
+                            .find(|c| &c.var == v)
+                            .map(|c| c.idx.clone())
+                    };
+                    if let Some(idx) = idx {
+                        if view == *v {
+                            return Ok(format!(
+                                "{pad}rsa_buf_write_ln_span(&{buf}, &{pos}, &{cap}, {view}, {idx});\n"
+                            ));
+                        }
+                    }
+                }
+            }
             // muse 50061: writeln_str is one rsa_buf_write_ln
             // call (value + newline), not value + "\n" appends.
             // muse 51560: suffix-byte forms append the folded
@@ -16621,11 +16754,15 @@ fn lower_for_split_terminator(
         },
         _ => None,
     };
-    let fused_needles = if sep_byte.is_some() {
+    let (fused_needles, split_touched) = if sep_byte.is_some() {
         fused_scan_needles(body, var, recv_name, local_strs)
     } else {
-        Vec::new()
+        (Vec::new(), true)
     };
+    // muse 51885: span merge applies only to a "\n" terminator
+    // (the writeln newline is the byte already after the part)
+    // over an untouched variable/receiver pair.
+    let span_ok = sep_byte == Some(10) && !split_touched;
     let mut names: Vec<String> = Vec::new();
     let alloc = |suffix: &str, names: &mut Vec<String>| -> String {
         let mut name = format!("__s09_{var}_{suffix}{seq_suffix}");
@@ -17028,6 +17165,12 @@ fn lower_for_split_terminator(
         s.push_str(&format!("{pad}    }};\n"));
     }
     }
+    if span_ok {
+        cx.span_merge.borrow_mut().push(SpanMergeCtx {
+            var: var.to_string(),
+            idx: idx_n.clone(),
+        });
+    }
     if !needle_names.is_empty() {
         cx.fused_split.borrow_mut().push(FusedSplitCtx {
             var: var.to_string(),
@@ -17050,6 +17193,9 @@ fn lower_for_split_terminator(
     }
     if !needle_names.is_empty() {
         cx.fused_split.borrow_mut().pop();
+    }
+    if span_ok {
+        cx.span_merge.borrow_mut().pop();
     }
     if let Some(e) = body_err {
         return Err(e);
@@ -18870,6 +19016,33 @@ mod tests {
         // Only writeln!(out) itself appends an empty ln piece.
         assert_eq!(sla.matches("STR_PTR(\"\")").count(), 1, "{sla}");
         assert!(sla.contains("fn rsa_buf_write_ln(buf: &Vec<u64>, pos: &i64, cap: &i64, s: Str)"), "{sla}");
+    }
+
+    #[test]
+    fn emits_span_merge_writeln_split_terminator_51885() {
+        // muse 51885: writeln! of the split_terminator("\n") loop
+        // variable merges part + source terminator into one span
+        // copy (term = separator index); a non-"\n" separator and
+        // a mutated loop variable keep rsa_buf_write_ln.
+        let sla = emit(
+            "use std::io::Write; fn main() -> i32 { let text: String = format!(\"a\\nb\\n\"); let mut out = std::io::BufWriter::new(std::io::stdout()); for line in text.split_terminator(\"\\n\") { writeln!(out, \"{}\", line); } out.flush(); return 0; }",
+        );
+        assert!(
+            sla.contains("rsa_buf_write_ln_span(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, line, __s09_line_idx"),
+            "{sla}"
+        );
+        assert!(
+            sla.contains("fn rsa_buf_write_ln_span(buf: &Vec<u64>, pos: &i64, cap: &i64, s: Str, term: i64)"),
+            "{sla}"
+        );
+        let sla2 = emit(
+            "use std::io::Write; fn main() -> i32 { let text: String = format!(\"a,b,\"); let mut out = std::io::BufWriter::new(std::io::stdout()); for line in text.split_terminator(\",\") { writeln!(out, \"{}\", line); } out.flush(); return 0; }",
+        );
+        assert!(
+            sla2.contains("rsa_buf_write_ln(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, line);"),
+            "{sla2}"
+        );
+        assert!(!sla2.contains("rsa_buf_write_ln_span(&__bw_out_buf"), "{sla2}");
     }
 
     #[test]

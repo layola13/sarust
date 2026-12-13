@@ -780,7 +780,26 @@ const INDEX_OF_HELPER: &str = r#"fn rsa_str_index_of(s: Str, ndl: Str, from: u64
 /// 50061): one helper call per line instead of a separate
 /// newline append plus the empty sentinel append the hoist
 /// used to leave -- each extra call measured ~0.3-0.5s per
-/// 1.56M lines on the 100MB sagrep corpus. Deviations, named: only the
+/// 1.56M lines on the 100MB sagrep corpus. Muse 51420
+/// decomposition of the remaining output wall (2M-line
+/// writeln probe, min of 9 interleaved, load ~14): base
+/// 0.519s, no-copy bound 0.064s, no-flush-write bound
+/// ~base (the 64K flush write is free to /dev/null), and
+/// dropping the two tail slice views alone 0.367s -- each
+/// `__slice_view` is a heap `alloc Slice_SIZE` in the
+/// emitted SA, so the copy's five views per line (source,
+/// dest, tail pair, newline) were the wall, not the word
+/// stores or the flush. The copy therefore stores through
+/// the buffer Vec itself when the position is word-aligned
+/// (the bulk-output steady state: 64-byte lines keep pos
+/// aligned), unrolls the word loop four-wide, skips the
+/// tail views when the length is a whole number of words,
+/// and `rsa_buf_write_ln` inlines that aligned path so a
+/// line costs one call and at most four views; the
+/// unaligned and short paths keep the view form. No
+/// endian assumption: a little-endian tail-merge variant
+/// measured no better than this portable form (plain
+/// high100 min/med 0.718/0.819 vs 0.668/0.819 same window). Deviations, named: only the
 /// stdout sink, only a `let mut` local in the same fn (no
 /// passing/returning/storing the writer in v1), no drop-flush
 /// (an explicit `.flush()` is required, unlike native
@@ -832,6 +851,35 @@ fn rsa_buf_reserve(buf: &Vec<u64>, pos: &i64, cap: &i64, add: i64) -> bool {
 }
 fn rsa_buf_copy(buf: &Vec<u64>, pos: &i64, s: Str) {
     let p: u64 = (*pos) as u64;
+    if s.len >= 8 {
+        if p % 8 == 0 {
+            let words: u64 = s.len / 8;
+            let sw: &[u64] = __slice_view(s.ptr as ptr, words);
+            let base: u64 = p / 8;
+            let i: u64 = 0;
+            while i + 4 <= words {
+                buf[base + i] = sw[i];
+                buf[base + i + 1] = sw[i + 1];
+                buf[base + i + 2] = sw[i + 2];
+                buf[base + i + 3] = sw[i + 3];
+                i = i + 4;
+            }
+            while i < words {
+                buf[base + i] = sw[i];
+                i = i + 1;
+            }
+            if s.len % 8 != 0 {
+                let q = &buf[0];
+                let bp = q as u64;
+                let tail: u64 = s.len - 8;
+                let tw: &[u64] = __slice_view((s.ptr + tail) as ptr, 1);
+                let tdw: &[u64] = __slice_view((bp + p + tail) as ptr, 1);
+                tdw[0] = tw[0];
+            };
+            *pos = (*pos) + s.len as i64;
+            return;
+        };
+    };
     let q = &buf[0];
     let bp = q as u64;
     if s.len >= 8 {
@@ -839,14 +887,23 @@ fn rsa_buf_copy(buf: &Vec<u64>, pos: &i64, s: Str) {
         let sw: &[u64] = __slice_view(s.ptr as ptr, words);
         let dw: &[u64] = __slice_view((bp + p) as ptr, words);
         let i: u64 = 0;
+        while i + 4 <= words {
+            dw[i] = sw[i];
+            dw[i + 1] = sw[i + 1];
+            dw[i + 2] = sw[i + 2];
+            dw[i + 3] = sw[i + 3];
+            i = i + 4;
+        }
         while i < words {
             dw[i] = sw[i];
             i = i + 1;
         }
-        let tail: u64 = s.len - 8;
-        let tw: &[u64] = __slice_view((s.ptr + tail) as ptr, 1);
-        let tdw: &[u64] = __slice_view((bp + p + tail) as ptr, 1);
-        tdw[0] = tw[0];
+        if s.len % 8 != 0 {
+            let tail: u64 = s.len - 8;
+            let tw: &[u64] = __slice_view((s.ptr + tail) as ptr, 1);
+            let tdw: &[u64] = __slice_view((bp + p + tail) as ptr, 1);
+            tdw[0] = tw[0];
+        };
     } else {
         let view = __slice_view(s.ptr as ptr, s.len);
         let dv = __slice_view((bp + p) as ptr, s.len);
@@ -872,6 +929,38 @@ fn rsa_buf_write_ln(buf: &Vec<u64>, pos: &i64, cap: &i64, s: Str) {
         if !rsa_buf_reserve(buf, pos, cap, s.len as i64 + 1) {
             sa_io_write_all(sa_io_stdout(), s.ptr as ptr, s.len);
             sa_io_write_all(sa_io_stdout(), STR_PTR("\n") as ptr, 1);
+            return;
+        };
+    };
+    let p: u64 = (*pos) as u64;
+    if s.len >= 8 {
+        if p % 8 == 0 {
+            let words: u64 = s.len / 8;
+            let sw: &[u64] = __slice_view(s.ptr as ptr, words);
+            let base: u64 = p / 8;
+            let i: u64 = 0;
+            while i + 4 <= words {
+                buf[base + i] = sw[i];
+                buf[base + i + 1] = sw[i + 1];
+                buf[base + i + 2] = sw[i + 2];
+                buf[base + i + 3] = sw[i + 3];
+                i = i + 4;
+            }
+            while i < words {
+                buf[base + i] = sw[i];
+                i = i + 1;
+            }
+            let q = &buf[0];
+            let bp = q as u64;
+            if s.len % 8 != 0 {
+                let tail: u64 = s.len - 8;
+                let tw: &[u64] = __slice_view((s.ptr + tail) as ptr, 1);
+                let tdw: &[u64] = __slice_view((bp + p + tail) as ptr, 1);
+                tdw[0] = tw[0];
+            };
+            let dv = __slice_view((bp + p + s.len) as ptr, 1);
+            dv[0] = 10;
+            *pos = (p + s.len + 1) as i64;
             return;
         };
     };
@@ -1000,6 +1089,35 @@ fn rsa_out_copy(buf: &Vec<u64>, pos: &i64, s: Str) {
         };
     };
     let p: u64 = (*pos) as u64;
+    if s.len >= 8 {
+        if p % 8 == 0 {
+            let words: u64 = s.len / 8;
+            let sw: &[u64] = __slice_view(s.ptr as ptr, words);
+            let base: u64 = p / 8;
+            let i: u64 = 0;
+            while i + 4 <= words {
+                buf[base + i] = sw[i];
+                buf[base + i + 1] = sw[i + 1];
+                buf[base + i + 2] = sw[i + 2];
+                buf[base + i + 3] = sw[i + 3];
+                i = i + 4;
+            }
+            while i < words {
+                buf[base + i] = sw[i];
+                i = i + 1;
+            }
+            if s.len % 8 != 0 {
+                let q = &buf[0];
+                let bp = q as u64;
+                let tail: u64 = s.len - 8;
+                let tw: &[u64] = __slice_view((s.ptr + tail) as ptr, 1);
+                let tdw: &[u64] = __slice_view((bp + p + tail) as ptr, 1);
+                tdw[0] = tw[0];
+            };
+            *pos = (*pos) + s.len as i64;
+            return;
+        };
+    };
     let q = &buf[0];
     let bp = q as u64;
     if s.len >= 8 {
@@ -1007,14 +1125,23 @@ fn rsa_out_copy(buf: &Vec<u64>, pos: &i64, s: Str) {
         let sw: &[u64] = __slice_view(s.ptr as ptr, words);
         let dw: &[u64] = __slice_view((bp + p) as ptr, words);
         let i: u64 = 0;
+        while i + 4 <= words {
+            dw[i] = sw[i];
+            dw[i + 1] = sw[i + 1];
+            dw[i + 2] = sw[i + 2];
+            dw[i + 3] = sw[i + 3];
+            i = i + 4;
+        }
         while i < words {
             dw[i] = sw[i];
             i = i + 1;
         }
-        let tail: u64 = s.len - 8;
-        let tw: &[u64] = __slice_view((s.ptr + tail) as ptr, 1);
-        let tdw: &[u64] = __slice_view((bp + p + tail) as ptr, 1);
-        tdw[0] = tw[0];
+        if s.len % 8 != 0 {
+            let tail: u64 = s.len - 8;
+            let tw: &[u64] = __slice_view((s.ptr + tail) as ptr, 1);
+            let tdw: &[u64] = __slice_view((bp + p + tail) as ptr, 1);
+            tdw[0] = tw[0];
+        };
     } else {
         let view = __slice_view(s.ptr as ptr, s.len);
         let dv = __slice_view((bp + p) as ptr, s.len);
@@ -1036,6 +1163,46 @@ fn rsa_out_byte(buf: &Vec<u64>, pos: &i64, b: u8) {
     *pos = (*pos) + 1;
 }
 fn rsa_out_copy_ln(buf: &Vec<u64>, pos: &i64, s: Str) {
+    if (*pos) + s.len as i64 + 1 > 128 {
+        rsa_out_flush(buf, pos);
+        if s.len + 1 > 128 {
+            sa_io_write_all(sa_io_stdout(), s.ptr as ptr, s.len);
+            sa_io_write_all(sa_io_stdout(), STR_PTR("\n") as ptr, 1);
+            return;
+        };
+    };
+    let p: u64 = (*pos) as u64;
+    if s.len >= 8 {
+        if p % 8 == 0 {
+            let words: u64 = s.len / 8;
+            let sw: &[u64] = __slice_view(s.ptr as ptr, words);
+            let base: u64 = p / 8;
+            let i: u64 = 0;
+            while i + 4 <= words {
+                buf[base + i] = sw[i];
+                buf[base + i + 1] = sw[i + 1];
+                buf[base + i + 2] = sw[i + 2];
+                buf[base + i + 3] = sw[i + 3];
+                i = i + 4;
+            }
+            while i < words {
+                buf[base + i] = sw[i];
+                i = i + 1;
+            }
+            let q = &buf[0];
+            let bp = q as u64;
+            if s.len % 8 != 0 {
+                let tail: u64 = s.len - 8;
+                let tw: &[u64] = __slice_view((s.ptr + tail) as ptr, 1);
+                let tdw: &[u64] = __slice_view((bp + p + tail) as ptr, 1);
+                tdw[0] = tw[0];
+            };
+            let dv = __slice_view((bp + p + s.len) as ptr, 1);
+            dv[0] = 10;
+            *pos = (p + s.len + 1) as i64;
+            return;
+        };
+    };
     rsa_out_copy(buf, pos, s);
     rsa_out_byte(buf, pos, 10);
 }

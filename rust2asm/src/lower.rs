@@ -989,7 +989,7 @@ fn rsa_buf_push_byte(buf: &Vec<u64>, pos: &i64, cap: &i64, b: u8) {
     dv[(*pos) as u64] = b;
     *pos = (*pos) + 1;
 }
-fn rsa_buf_write_mag(buf: &Vec<u64>, pos: &i64, cap: &i64, v: u64, neg: bool, ln: bool) {
+fn rsa_buf_write_mag(buf: &Vec<u64>, pos: &i64, cap: &i64, v: u64, neg: bool, ln: bool, suffix: u64) {
     let digits: i64 = 1;
     let t: u64 = v;
     while t >= 10 {
@@ -998,6 +998,7 @@ fn rsa_buf_write_mag(buf: &Vec<u64>, pos: &i64, cap: &i64, v: u64, neg: bool, ln
     }
     let total: i64 = digits;
     if neg { total = total + 1; };
+    if suffix != 0 { total = total + 1; };
     if ln { total = total + 1; };
     if (*pos) + total > (*cap) {
         rsa_buf_reserve(buf, pos, cap, total);
@@ -1008,6 +1009,10 @@ fn rsa_buf_write_mag(buf: &Vec<u64>, pos: &i64, cap: &i64, v: u64, neg: bool, ln
     if ln {
         k = k - 1;
         dv[k] = 10;
+    };
+    if suffix != 0 {
+        k = k - 1;
+        dv[k] = suffix as u8;
     };
     let m: u64 = v;
     while m >= 10 {
@@ -1024,24 +1029,74 @@ fn rsa_buf_write_mag(buf: &Vec<u64>, pos: &i64, cap: &i64, v: u64, neg: bool, ln
     *pos = (*pos) + total;
 }
 fn rsa_buf_write_u64(buf: &Vec<u64>, pos: &i64, cap: &i64, v: u64) {
-    rsa_buf_write_mag(buf, pos, cap, v, false, false);
+    rsa_buf_write_mag(buf, pos, cap, v, false, false, 0);
 }
 fn rsa_buf_write_i64(buf: &Vec<u64>, pos: &i64, cap: &i64, v: i64) {
     if v < 0 {
-        rsa_buf_write_mag(buf, pos, cap, (0 - (v + 1)) as u64 + 1, true, false);
+        rsa_buf_write_mag(buf, pos, cap, (0 - (v + 1)) as u64 + 1, true, false, 0);
     } else {
-        rsa_buf_write_mag(buf, pos, cap, v as u64, false, false);
+        rsa_buf_write_mag(buf, pos, cap, v as u64, false, false, 0);
     };
 }
 fn rsa_buf_write_u64_ln(buf: &Vec<u64>, pos: &i64, cap: &i64, v: u64) {
-    rsa_buf_write_mag(buf, pos, cap, v, false, true);
+    rsa_buf_write_mag(buf, pos, cap, v, false, true, 0);
 }
 fn rsa_buf_write_i64_ln(buf: &Vec<u64>, pos: &i64, cap: &i64, v: i64) {
     if v < 0 {
-        rsa_buf_write_mag(buf, pos, cap, (0 - (v + 1)) as u64 + 1, true, true);
+        rsa_buf_write_mag(buf, pos, cap, (0 - (v + 1)) as u64 + 1, true, true, 0);
     } else {
-        rsa_buf_write_mag(buf, pos, cap, v as u64, false, true);
+        rsa_buf_write_mag(buf, pos, cap, v as u64, false, true, 0);
     };
+}
+fn rsa_buf_write_u64_b(buf: &Vec<u64>, pos: &i64, cap: &i64, v: u64, b: u64) {
+    rsa_buf_write_mag(buf, pos, cap, v, false, false, b);
+}
+fn rsa_buf_write_i64_b(buf: &Vec<u64>, pos: &i64, cap: &i64, v: i64, b: u64) {
+    if v < 0 {
+        rsa_buf_write_mag(buf, pos, cap, (0 - (v + 1)) as u64 + 1, true, false, b);
+    } else {
+        rsa_buf_write_mag(buf, pos, cap, v as u64, false, false, b);
+    };
+}
+fn rsa_buf_write_u64_b_ln(buf: &Vec<u64>, pos: &i64, cap: &i64, v: u64, b: u64) {
+    rsa_buf_write_mag(buf, pos, cap, v, false, true, b);
+}
+fn rsa_buf_write_i64_b_ln(buf: &Vec<u64>, pos: &i64, cap: &i64, v: i64, b: u64) {
+    if v < 0 {
+        rsa_buf_write_mag(buf, pos, cap, (0 - (v + 1)) as u64 + 1, true, true, b);
+    } else {
+        rsa_buf_write_mag(buf, pos, cap, v as u64, false, true, b);
+    };
+}
+fn rsa_buf_write_b(buf: &Vec<u64>, pos: &i64, cap: &i64, s: Str, b: u64) {
+    if (*pos) + s.len as i64 + 1 > (*cap) {
+        if !rsa_buf_reserve(buf, pos, cap, s.len as i64 + 1) {
+            sa_io_write_all(sa_io_stdout(), s.ptr as ptr, s.len);
+            rsa_buf_push_byte(buf, pos, cap, b as u8);
+            return;
+        };
+    };
+    rsa_buf_copy(buf, pos, s);
+    let q = &buf[0];
+    let dv = __slice_view((q as u64) as ptr, (*cap) as u64);
+    dv[(*pos) as u64] = b as u8;
+    *pos = (*pos) + 1;
+}
+fn rsa_buf_write_b_ln(buf: &Vec<u64>, pos: &i64, cap: &i64, s: Str, b: u64) {
+    if (*pos) + s.len as i64 + 2 > (*cap) {
+        if !rsa_buf_reserve(buf, pos, cap, s.len as i64 + 2) {
+            sa_io_write_all(sa_io_stdout(), s.ptr as ptr, s.len);
+            rsa_buf_push_byte(buf, pos, cap, b as u8);
+            rsa_buf_push_byte(buf, pos, cap, 10);
+            return;
+        };
+    };
+    rsa_buf_copy(buf, pos, s);
+    let q = &buf[0];
+    let dv = __slice_view((q as u64) as ptr, (*cap) as u64);
+    dv[(*pos) as u64] = b as u8;
+    dv[(*pos) as u64 + 1] = 10;
+    *pos = (*pos) + 2;
 }
 "#;
 /// Direct-stdout piece helpers (muse 50531, scratch assembly
@@ -7200,6 +7255,26 @@ fn needs_str_temp(e: &Expr, kinds: &HashMap<String, StrKind>, cur: &[String], cx
 /// (rsa_buf_write_i64/u64) or the stdout scratch
 /// (rsa_out_i64/u64) instead of through the SLA fmt runtime's
 /// integer formatting.
+/// muse 51560: internal BufWriter piece names with a folded
+/// single-byte literal suffix (`write_int_b58` = integer piece
+/// plus ':'), produced only by `fmt_pieces`. Returns the base
+/// piece name and the suffix byte.
+fn suffix_piece(name: &str) -> Option<(&str, u64)> {
+    let (base, digits) = name.rsplit_once("_b")?;
+    if !matches!(
+        base,
+        "write_str" | "write_int" | "write_uint" | "writeln_str" | "writeln_int"
+            | "writeln_uint"
+    ) {
+        return None;
+    }
+    let byte: u64 = digits.parse().ok()?;
+    if !(32..=126).contains(&byte) {
+        return None;
+    }
+    Some((base, byte))
+}
+
 fn fmt_pieces(
     name: &str,
     args: &[Expr],
@@ -7245,7 +7320,30 @@ fn fmt_pieces(
     for seg in &segs {
         match seg {
             FmtSeg::Lit(text) => {
-                if !text.is_empty() {
+                // muse 51560: a single printable byte literal
+                // (the ":" in "{}:{}") folds into the previous
+                // BufWriter piece as a suffix byte instead of
+                // its own append call -- per line that call was
+                // a short-path copy with two slice views (the
+                // -n high100 wall: folding measured min
+                // 1.46 -> 1.13, med 1.61 -> 1.26, load ~9).
+                let folded = writer.is_some()
+                    && text.len() == 1
+                    && matches!(text.as_bytes()[0], 32..=126)
+                    && !matches!(text.as_bytes()[0], b'\\' | b'"' | b'{' | b'}')
+                    && match out.last_mut() {
+                        Some(Stmt::Expr(Expr::BuiltinPrint { name: last, .. }))
+                            if matches!(
+                                last.as_str(),
+                                "write_str" | "write_int" | "write_uint"
+                            ) =>
+                        {
+                            *last = format!("{last}_b{}", text.as_bytes()[0]);
+                            true
+                        }
+                        _ => false,
+                    };
+                if !folded && !text.is_empty() {
                     push(&mut out, str_name, Expr::Str(text.clone()));
                 }
             }
@@ -7314,6 +7412,17 @@ fn fmt_pieces(
                     "out_int" => "out_int_ln".to_string(),
                     "out_uint" => "out_uint_ln".to_string(),
                     "out_str" => "out_str_ln".to_string(),
+                    // muse 51560 suffix-byte pieces keep the
+                    // byte and gain the newline.
+                    s if s.starts_with("write_int_b") => {
+                        format!("writeln_int_b{}", &s["write_int_b".len()..])
+                    }
+                    s if s.starts_with("write_uint_b") => {
+                        format!("writeln_uint_b{}", &s["write_uint_b".len()..])
+                    }
+                    s if s.starts_with("write_str_b") => {
+                        format!("writeln_str_b{}", &s["write_str_b".len()..])
+                    }
                     _ => "writeln_str".to_string(),
                 };
             }
@@ -15793,7 +15902,7 @@ fn lower_expr_stmt(
                     | "write_uint"
                     | "writeln_int"
                     | "writeln_uint"
-            ) =>
+            ) || suffix_piece(name).is_some() =>
         {
             if matches!(name.as_str(), "write" | "writeln") {
                 return Err(RsaError::lower(format!(
@@ -15823,25 +15932,38 @@ fn lower_expr_stmt(
             let buf = bufwriter_buf_name(&writer);
             let pos = bufwriter_pos_name(&writer);
             let cap = bufwriter_cap_name(&writer);
+            let (base_name, suffix_byte) = match suffix_piece(name) {
+                Some((b, byte)) => (b, Some(byte)),
+                None => (name.as_str(), None),
+            };
             if matches!(
-                name.as_str(),
+                base_name,
                 "write_int" | "write_uint" | "writeln_int" | "writeln_uint"
             ) {
-                let cast = if name.ends_with("int") && !name.ends_with("uint") {
+                let cast = if base_name.ends_with("int") && !base_name.ends_with("uint") {
                     "i64"
                 } else {
                     "u64"
                 };
-                let helper = match name.as_str() {
-                    "write_int" => "rsa_buf_write_i64",
-                    "writeln_int" => "rsa_buf_write_i64_ln",
-                    "writeln_uint" => "rsa_buf_write_u64_ln",
+                let helper = match (base_name, suffix_byte) {
+                    ("write_int", Some(_)) => "rsa_buf_write_i64_b",
+                    ("writeln_int", Some(_)) => "rsa_buf_write_i64_b_ln",
+                    ("write_uint", Some(_)) => "rsa_buf_write_u64_b",
+                    ("writeln_uint", Some(_)) => "rsa_buf_write_u64_b_ln",
+                    ("write_int", None) => "rsa_buf_write_i64",
+                    ("writeln_int", None) => "rsa_buf_write_i64_ln",
+                    ("writeln_uint", None) => "rsa_buf_write_u64_ln",
                     _ => "rsa_buf_write_u64",
                 };
                 let v = lower_expr(&args[1], in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
-                return Ok(format!(
-                    "{pad}{helper}(&{buf}, &{pos}, &{cap}, ({v}) as {cast});\n"
-                ));
+                return Ok(match suffix_byte {
+                    Some(byte) => format!(
+                        "{pad}{helper}(&{buf}, &{pos}, &{cap}, ({v}) as {cast}, {byte});\n"
+                    ),
+                    None => format!(
+                        "{pad}{helper}(&{buf}, &{pos}, &{cap}, ({v}) as {cast});\n"
+                    ),
+                });
             }
             let kind = match expr_str_kind(&args[1], local_strs, cur, cx) {
                 Some(k) => k,
@@ -15857,12 +15979,20 @@ fn lower_expr_stmt(
             )?;
             // muse 50061: writeln_str is one rsa_buf_write_ln
             // call (value + newline), not value + "\n" appends.
-            let helper = if name == "writeln_str" {
-                "rsa_buf_write_ln"
-            } else {
-                "rsa_buf_write"
+            // muse 51560: suffix-byte forms append the folded
+            // literal byte in the same call.
+            let helper = match (base_name, suffix_byte) {
+                ("writeln_str", Some(_)) => "rsa_buf_write_b_ln",
+                ("write_str", Some(_)) => "rsa_buf_write_b",
+                ("writeln_str", None) => "rsa_buf_write_ln",
+                _ => "rsa_buf_write",
             };
-            Ok(format!("{pad}{helper}(&{buf}, &{pos}, &{cap}, {view});\n"))
+            Ok(match suffix_byte {
+                Some(byte) => {
+                    format!("{pad}{helper}(&{buf}, &{pos}, &{cap}, {view}, {byte});\n")
+                }
+                None => format!("{pad}{helper}(&{buf}, &{pos}, &{cap}, {view});\n"),
+            })
         }
         // Batch output (muse 49623): `out.flush()` as a statement
         // lowers to rsa_buf_flush of the synthetic bindings.
@@ -18683,12 +18813,13 @@ mod tests {
     fn emits_bufwriter_writeln_folds_newline_50061() {
         // muse 50061: writeln! pieces fold the newline into the
         // last piece and leave no empty sentinel append; write!
-        // keeps plain appends.
+        // keeps plain appends. muse 51560: the single-byte ":"
+        // literal folds into the integer piece as suffix byte 58.
         let sla = emit(
             "use std::io::Write; fn main() -> i32 { let mut out = std::io::BufWriter::new(std::io::stdout()); let s: String = format!(\"x\"); writeln!(out, \"{}:{}\", 7, s); write!(out, \"{}\", s); writeln!(out); out.flush(); return 0; }",
         );
         assert!(
-            sla.contains("rsa_buf_write_i64(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, (7) as i64);"),
+            sla.contains("rsa_buf_write_i64_b(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, (7) as i64, 58);"),
             "{sla}"
         );
         assert!(

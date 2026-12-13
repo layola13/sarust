@@ -18280,6 +18280,20 @@ fn lower_for_split_terminator(
     let hmm_n = alloc("hmm", &mut names);
     let k_n = alloc("k", &mut names);
     let t_n = alloc("t", &mut names);
+    // Muse 52205 candidate word-verify names (merged arm):
+    // the hoisted needle word / mask / eligibility flag, the
+    // candidate word, its build index, the tail word index /
+    // offset, and the ASCII fold constants.
+    let nword_n = alloc("nword", &mut names);
+    let nmask_n = alloc("nmask", &mut names);
+    let nwok_n = alloc("nwok", &mut names);
+    let cw_n = alloc("cw", &mut names);
+    let nj_n = alloc("nj", &mut names);
+    let tw_n = alloc("tw", &mut names);
+    let tk_n = alloc("tk", &mut names);
+    let f7f_n = alloc("f7f", &mut names);
+    let f3f_n = alloc("f3f", &mut names);
+    let f25_n = alloc("f25", &mut names);
     // Muse 52058: first-byte / verify-byte match conditions,
     // fold-aware only for an elided fold; otherwise the
     // emitted text is byte-identical to the plain form.
@@ -18302,6 +18316,62 @@ fn lower_for_split_terminator(
         } else {
             format!("{view_n}[{idx} + {hj}] != {nview}[{hj}]")
         }
+    };
+    // Muse 52205: merged-arm candidate verification. For a
+    // needle of at most eight bytes whose candidate word and
+    // its successor are both in the source word view, the
+    // eight bytes at the candidate are assembled from the two
+    // aligned words (shift-merge, direction by the 52117
+    // endian probe) and compared in one masked word compare
+    // against the hoisted needle word -- replacing the
+    // per-byte verify loop (probe: removing verify entirely
+    // saved ~0.10s min on plain high, the word compare
+    // recovers about half of that). On the fold-aware path
+    // the candidate word is ASCII-folded word-wise first
+    // (SWAR: bytes A-Z gain 0x20, every other byte is
+    // unchanged, so an uppercase needle byte still never
+    // matches, exactly as the byte loop). Every other shape
+    // -- longer needle, candidate in the last source word
+    // with a nonzero offset, tail candidate past the word
+    // view -- keeps the original byte loop verbatim. The
+    // non-merged arms do not use this emitter at all.
+    let emit_word_verify = |sp: &str,
+                            idx: &str,
+                            wi: &str,
+                            k: &str,
+                            ndl: &str,
+                            nview: &str,
+                            hj: &str,
+                            hok: &str|
+     -> String {
+        let mut v = String::new();
+        v.push_str(&format!("{pad}{sp}let {hok}: bool = false;\n"));
+        v.push_str(&format!(
+            "{pad}{sp}if {nwok_n} == 1 && {wi} < {words_n} && ({k} == 0 || {wi} + 1 < {words_n}) {{\n"
+        ));
+        v.push_str(&format!("{pad}{sp}    let {cw_n}: u64 = 0;\n"));
+        v.push_str(&format!(
+            "{pad}{sp}    if {k} == 0 {{ {cw_n} = {w_n}[{wi}]; }} else if {le_n} == 1 {{ {cw_n} = ({w_n}[{wi}] >> ({k} * 8)) | ({w_n}[{wi} + 1] << ((8 - {k}) * 8)); }} else {{ {cw_n} = ({w_n}[{wi}] << ({k} * 8)) | ({w_n}[{wi} + 1] >> ((8 - {k}) * 8)); }};\n"
+        ));
+        if fold_aware {
+            v.push_str(&format!(
+                "{pad}{sp}    {cw_n} = {cw_n} | (((({cw_n} & {f7f_n}) + {f3f_n}) & (0 - (({cw_n} & {f7f_n}) + {f25_n}) - 1) & (0 - {cw_n} - 1) & {hi_n}) >> 2);\n"
+            ));
+        }
+        v.push_str(&format!(
+            "{pad}{sp}    if ({cw_n} & {nmask_n}) == {nword_n} {{ {hok} = true; }};\n"
+        ));
+        v.push_str(&format!("{pad}{sp}}} else {{\n"));
+        v.push_str(&format!("{pad}{sp}    let {hj}: u64 = 1;\n"));
+        v.push_str(&format!("{pad}{sp}    {hok} = true;\n"));
+        v.push_str(&format!("{pad}{sp}    while {hj} < {ndl}.len {{\n"));
+        v.push_str(&format!(
+            "{pad}{sp}        if {} {{ {hok} = false; {hj} = {ndl}.len; }} else {{ {hj} = {hj} + 1; }};\n",
+            verify_neq(idx, hj, nview)
+        ));
+        v.push_str(&format!("{pad}{sp}    }}\n"));
+        v.push_str(&format!("{pad}{sp}}};\n"));
+        v
     };
     // Bind by field copy, not by value (same UseAfterMove reason
     // as the split arm's src binding).
@@ -18395,6 +18465,49 @@ fn lower_for_split_terminator(
         s.push_str(&format!(
             "{pad}if ({probe_n}[0] & 255) == 97 {{ {le_n} = 1; }};\n"
         ));
+        // Muse 52205: hoist the needle word / mask /
+        // eligibility for the candidate word compare. The
+        // needle bytes are packed in target byte order (first
+        // byte in the lowest lane little-endian, highest lane
+        // big-endian) so the masked compare matches the
+        // shift-merged candidate word on either target. The
+        // mask covers exactly the needle lanes; a needle
+        // longer than eight bytes (or empty) clears nwok and
+        // every candidate keeps the byte loop.
+        let set = &needle_names[0].1;
+        let (ndl_n, nview_n) = (&set[0], &set[1]);
+        s.push_str(&format!("{pad}let {nword_n}: u64 = 0;\n"));
+        s.push_str(&format!("{pad}let {nmask_n}: u64 = 0;\n"));
+        s.push_str(&format!("{pad}let {nj_n}: u64 = 0;\n"));
+        s.push_str(&format!(
+            "{pad}while {nj_n} < {ndl_n}.len && {nj_n} < 8 {{\n"
+        ));
+        s.push_str(&format!(
+            "{pad}    if {le_n} == 1 {{ {nword_n} = {nword_n} | (({nview_n}[{nj_n}] as u64) << ({nj_n} * 8)); }} else {{ {nword_n} = {nword_n} | (({nview_n}[{nj_n}] as u64) << ((7 - {nj_n}) * 8)); }};\n"
+        ));
+        s.push_str(&format!("{pad}    {nj_n} = {nj_n} + 1;\n"));
+        s.push_str(&format!("{pad}}}\n"));
+        s.push_str(&format!(
+            "{pad}if {ndl_n}.len >= 8 {{ {nmask_n} = 0 - 1; }} else if {ndl_n}.len > 0 && {le_n} == 1 {{ {nmask_n} = (1 << ({ndl_n}.len * 8)) - 1; }} else if {ndl_n}.len > 0 {{ {nmask_n} = (0 - 1) << ((8 - {ndl_n}.len) * 8); }};\n"
+        ));
+        s.push_str(&format!("{pad}let {nwok_n}: u64 = 0;\n"));
+        s.push_str(&format!(
+            "{pad}if {ndl_n}.len <= 8 && {ndl_n}.len > 0 {{ {nwok_n} = 1; }};\n"
+        ));
+        if fold_aware {
+            // SWAR ASCII-fold constants, derived from the
+            // hoisted ones/hi broadcasts (the raw 0x7f7f...
+            // literal exceeds the SLA i64 literal range).
+            s.push_str(&format!(
+                "{pad}let {f7f_n}: u64 = {hi_n} - {ones_n};\n"
+            ));
+            s.push_str(&format!(
+                "{pad}let {f3f_n}: u64 = {ones_n} * 63;\n"
+            ));
+            s.push_str(&format!(
+                "{pad}let {f25_n}: u64 = {ones_n} * 37;\n"
+            ));
+        }
     }
     s.push_str(&format!("{pad}while {start_n} < {src_n}.len {{\n"));
     if merged {
@@ -18532,15 +18645,16 @@ fn lower_for_split_terminator(
         s.push_str(&format!(
             "{pad}                    if {hii_n} >= {start_n} && {hii_n} < {hiend_n} && {} && {hii_n} <= {mhlast_n} {{\n", first_eq(hii_n, nfirst_n)
         ));
-        s.push_str(&format!("{pad}                        let {hj_n}: u64 = 1;\n"));
-        s.push_str(&format!("{pad}                        let {hok_n}: bool = true;\n"));
-        s.push_str(&format!(
-            "{pad}                        while {hj_n} < {ndl_n}.len {{\n"
+        s.push_str(&emit_word_verify(
+            "                        ",
+            hii_n,
+            &wi_n,
+            &k_n,
+            ndl_n,
+            nview_n,
+            hj_n,
+            hok_n,
         ));
-        s.push_str(&format!(
-            "{pad}                            if {} {{ {hok_n} = false; {hj_n} = {ndl_n}.len; }} else {{ {hj_n} = {hj_n} + 1; }};\n", verify_neq(hii_n, hj_n, nview_n)
-        ));
-        s.push_str(&format!("{pad}                        }}\n"));
         s.push_str(&format!(
             "{pad}                        if {hok_n} {{ {hit_n} = 1; }};\n"
         ));
@@ -18566,15 +18680,22 @@ fn lower_for_split_terminator(
         s.push_str(&format!(
             "{pad}            }} else if {mok_n} == 1 && {hit_n} == 0 && {} && {i_n} <= {mhlast_n} {{\n", first_eq(&i_n, nfirst_n)
         ));
-        s.push_str(&format!("{pad}                let {hj_n}: u64 = 1;\n"));
-        s.push_str(&format!("{pad}                let {hok_n}: bool = true;\n"));
         s.push_str(&format!(
-            "{pad}                while {hj_n} < {ndl_n}.len {{\n"
+            "{pad}                let {tw_n}: u64 = {i_n} / 8;\n"
         ));
         s.push_str(&format!(
-            "{pad}                    if {} {{ {hok_n} = false; {hj_n} = {ndl_n}.len; }} else {{ {hj_n} = {hj_n} + 1; }};\n", verify_neq(&i_n, hj_n, nview_n)
+            "{pad}                let {tk_n}: u64 = {i_n} - {tw_n} * 8;\n"
         ));
-        s.push_str(&format!("{pad}                }}\n"));
+        s.push_str(&emit_word_verify(
+            "                ",
+            &i_n,
+            &tw_n,
+            &tk_n,
+            ndl_n,
+            nview_n,
+            hj_n,
+            hok_n,
+        ));
         s.push_str(&format!(
             "{pad}                if {hok_n} {{ {hit_n} = 1; }};\n"
         ));
@@ -20677,6 +20798,50 @@ mod tests {
             sla2.contains("rsa_buf_write_ln_span_w(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, line, __s09_line_idx, __s09_line_w, __s09_line_pstart);"),
             "{sla2}"
         );
+    }
+
+    #[test]
+    fn emits_candidate_word_verify_52205() {
+        // muse 52205: the merged split+contains loop verifies
+        // candidates with a masked word compare against the
+        // hoisted needle word (shift-merge of the candidate
+        // word and its successor, endian-probe direction),
+        // keeping the byte loop as the fallback arm. The
+        // fold-aware (-i elide) shape folds the candidate
+        // word word-wise first; the multi-needle (non-merged)
+        // loop emits no word-verify state at all.
+        let sla = emit(
+            "fn scan(text: String, pattern: &str) -> i64 { let mut hits: i64 = 0; for line in text.split_terminator(\"\\n\") { if line.contains(pattern) { hits = hits + 1; } } return hits; } fn main() -> i32 { return 0; }",
+        );
+        assert!(sla.contains("let __s09_line_nword: u64 = 0;"), "{sla}");
+        assert!(sla.contains("let __s09_line_nwok: u64 = 0;"), "{sla}");
+        assert!(
+            sla.contains("if __s09_line_nwok == 1 && __s09_line_wi < __s09_line_words && (__s09_line_k == 0 || __s09_line_wi + 1 < __s09_line_words) {"),
+            "{sla}"
+        );
+        assert!(
+            sla.contains("if (__s09_line_cw & __s09_line_nmask) == __s09_line_nword { __s09_line_hok = true; };"),
+            "{sla}"
+        );
+        // Tail site computes its word index / offset.
+        assert!(sla.contains("let __s09_line_tw: u64 = __s09_line_i / 8;"), "{sla}");
+        // Plain shape: no fold constants.
+        assert!(!sla.contains("__s09_line_f7f"), "{sla}");
+        // Fold-aware shape: SWAR fold of the candidate word.
+        let sla_i = emit(
+            "fn scan_folded(text: String, pattern: &str) -> i64 { let folded = text.to_ascii_lowercase(); let mut hits: i64 = 0; for fline in folded.split_terminator(\"\\n\") { if fline.contains(pattern) { hits = hits + 1; } } return hits; } fn main() -> i32 { return 0; }",
+        );
+        assert!(sla_i.contains("let __s09_fline_f7f: u64 = __s09_fline_hi - __s09_fline_ones;"), "{sla_i}");
+        assert!(
+            sla_i.contains("__s09_fline_cw = __s09_fline_cw | ((((__s09_fline_cw & __s09_fline_f7f) + __s09_fline_f3f)"),
+            "{sla_i}"
+        );
+        // Multi-needle (non-merged): no word-verify emission.
+        let sla2 = emit(
+            "fn scan(text: String) -> i64 { let mut hits: i64 = 0; for line in text.split_terminator(\"\\n\") { if line.contains(\"aa\") { hits = hits + 1; } if line.contains(\"bb\") { hits = hits + 1; } } return hits; } fn main() -> i32 { return 0; }",
+        );
+        assert!(!sla2.contains("__s09_line_nword"), "{sla2}");
+        assert!(!sla2.contains("__s09_line_cw"), "{sla2}");
     }
 
     #[test]

@@ -847,6 +847,22 @@ const INDEX_OF_HELPER: &str = r#"fn rsa_str_index_of(s: Str, ndl: Str, from: u64
 /// either way. Only the unmutated loop variable of a
 /// single-byte "\n" split_terminator qualifies (see
 /// `SpanMergeCtx`); every other shape keeps `rsa_buf_write_ln`.
+/// Muse 51908 extends the merge to the -i alias shape: in a
+/// `for fline in folded.split_terminator("\n")` loop where
+/// `folded` is the proven `text.to_ascii_lowercase()` of an
+/// untouched `text` (same length, "\n" bytes preserved by the
+/// ASCII fold), an `offset` local proven to track the part
+/// start (zero-initialised, incremented exactly once per
+/// iteration by `fline.len() + 1` as the body's last
+/// statement, no break/continue/return in the body), and a
+/// slice alias `let oline = &text[offset..offset +
+/// fline.len()]` whose `writeln!` sites the binding
+/// dominates, `oline` ends exactly at the separator index,
+/// so the byte after it is the source "\n" whenever the
+/// part is terminated -- the same span copy applies with
+/// the loop's separator index as `term`. Every unproven
+/// alias shape keeps `rsa_buf_write_ln` (see
+/// `span_alias_names`).
 /// endian assumption: a little-endian tail-merge variant
 /// measured no better than this portable form (plain
 /// high100 min/med 0.718/0.819 vs 0.668/0.819 same window). Deviations, named: only the
@@ -3470,6 +3486,12 @@ pub(crate) struct Cx {
     /// source terminator byte (see `rsa_buf_write_ln_span`).
     /// Interior mutability like `fused_split`.
     span_merge: std::cell::RefCell<Vec<SpanMergeCtx>>,
+    /// Per-fn alias facts for the -i span merge (muse 51908):
+    /// one entry per fn being lowered (see `FnAliasFacts`);
+    /// the split_terminator lowering consults the top entry
+    /// to prove a slice alias ends at the separator byte.
+    /// Interior mutability like `span_merge`.
+    alias_facts: std::cell::RefCell<Vec<FnAliasFacts>>,
     uses_print: bool,
     uses_format: bool,
     uses_args: bool,
@@ -3655,6 +3677,7 @@ impl Cx {
             split_loop_seq: std::cell::Cell::new(0),
             fused_split: std::cell::RefCell::new(Vec::new()),
             span_merge: std::cell::RefCell::new(Vec::new()),
+            alias_facts: std::cell::RefCell::new(Vec::new()),
             uses_print: false,
             uses_format: false,
             uses_args: false,
@@ -6744,6 +6767,485 @@ struct FusedSplitCtx {
 struct SpanMergeCtx {
     var: String,
     idx: String,
+    /// Proven slice aliases of the part in the source text
+    /// (muse 51908, the -i `oline` shape): each ends at the
+    /// separator index, so the same span copy applies.
+    aliases: Vec<String>,
+}
+
+/// Per-fn facts for the -i span-merge alias proof (muse
+/// 51908), collected over the desugared body in `lower_fn`:
+/// proven `folded = text.to_ascii_lowercase()` pairs,
+/// zero-initialised locals, binding/assignment counts per
+/// name (name-keyed, so any shadowing disqualifies), and
+/// every name the fn touches (assigns, mutating method,
+/// `&mut`, field/index/deref assign root).
+struct FnAliasFacts {
+    fold_src: HashMap<String, String>,
+    zero_init: HashSet<String>,
+    bind_count: HashMap<String, usize>,
+    assign_count: HashMap<String, usize>,
+    touched: HashSet<String>,
+    /// Touched other than by plain assignment (mutating
+    /// method, `&mut`, field/index/deref assign root): the
+    /// offset local's one assignment is its proven step, so
+    /// it must not appear here.
+    mut_touched: HashSet<String>,
+}
+
+fn alias_unwrap(e: &Expr) -> &Expr {
+    match e {
+        Expr::Cast(inner, _) => alias_unwrap(inner),
+        // Arith-desugar width mask on a narrow unsigned sum.
+        Expr::Binary(op, l, r) if op == "&" && matches!(r.as_ref(), Expr::Int(_)) => {
+            alias_unwrap(l)
+        }
+        _ => e,
+    }
+}
+
+fn alias_path(e: &Expr) -> Option<&str> {
+    match alias_unwrap(e) {
+        Expr::Path(n) => Some(n.as_str()),
+        _ => None,
+    }
+}
+
+fn alias_is_len_of(e: &Expr, var: &str) -> bool {
+    matches!(alias_unwrap(e), Expr::MethodCall { recv, name, args }
+        if name == "len" && args.is_empty() && alias_path(recv) == Some(var))
+}
+
+/// Flatten a `+` chain (through casts/masks) into operands.
+fn alias_plus_operands<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match alias_unwrap(e) {
+        Expr::Binary(op, l, r) if op == "+" => {
+            alias_plus_operands(l, out);
+            alias_plus_operands(r, out);
+        }
+        other => out.push(other),
+    }
+}
+
+/// `offset + var.len()` in either order, nothing else.
+fn alias_is_offset_plus_len(e: &Expr, offset: &str, var: &str) -> bool {
+    let mut ops = Vec::new();
+    alias_plus_operands(e, &mut ops);
+    ops.len() == 2
+        && ops.iter().any(|o| alias_path(o) == Some(offset))
+        && ops.iter().any(|o| alias_is_len_of(o, var))
+}
+
+/// `offset + var.len() + 1` in any order, nothing else.
+fn alias_is_offset_step(e: &Expr, offset: &str, var: &str) -> bool {
+    let mut ops = Vec::new();
+    alias_plus_operands(e, &mut ops);
+    ops.len() == 3
+        && ops.iter().any(|o| alias_path(o) == Some(offset))
+        && ops.iter().any(|o| alias_is_len_of(o, var))
+        && ops
+            .iter()
+            .any(|o| matches!(alias_unwrap(o), Expr::Int(v) if v == "1"))
+}
+
+struct AliasScan {
+    bind_count: HashMap<String, usize>,
+    assign_count: HashMap<String, usize>,
+    touched: HashSet<String>,
+    mut_touched: HashSet<String>,
+    lets: Vec<(String, Expr)>,
+    has_exit: bool,
+}
+
+impl AliasScan {
+    fn bind(&mut self, n: &str) {
+        *self.bind_count.entry(n.to_string()).or_insert(0) += 1;
+    }
+    fn stmts(&mut self, stmts: &[Stmt]) {
+        for st in stmts {
+            self.stmt(st);
+        }
+    }
+    fn stmt(&mut self, st: &Stmt) {
+        match st {
+            Stmt::Let { name, init, .. } => {
+                self.bind(name);
+                if let Some(e) = init {
+                    self.lets.push((name.clone(), e.clone()));
+                    self.expr(e);
+                }
+            }
+            Stmt::Return(e) => {
+                self.has_exit = true;
+                if let Some(e) = e {
+                    self.expr(e);
+                }
+            }
+            Stmt::Expr(e) => self.expr(e),
+            Stmt::Assign { target, value } => {
+                match target {
+                    AssignTarget::Path(n) => {
+                        *self.assign_count.entry(n.clone()).or_insert(0) += 1;
+                        self.touched.insert(n.clone());
+                    }
+                    AssignTarget::Field { recv, .. } => {
+                        if let Some(r) = expr_root_name(recv) {
+                            self.touched.insert(r.clone());
+                            self.mut_touched.insert(r);
+                        }
+                        self.expr(recv);
+                    }
+                    AssignTarget::Index { recv, idx } => {
+                        if let Some(r) = expr_root_name(recv) {
+                            self.touched.insert(r.clone());
+                            self.mut_touched.insert(r);
+                        }
+                        self.expr(recv);
+                        self.expr(idx);
+                    }
+                    AssignTarget::Deref(x) => {
+                        if let Some(r) = expr_root_name(x) {
+                            self.touched.insert(r.clone());
+                            self.mut_touched.insert(r);
+                        }
+                        self.expr(x);
+                    }
+                }
+                self.expr(value);
+            }
+            Stmt::Break | Stmt::Continue => self.has_exit = true,
+            Stmt::Release(_) => {}
+        }
+    }
+    fn expr(&mut self, e: &Expr) {
+        match e {
+            Expr::Int(_) | Expr::Str(_) | Expr::Char(_) | Expr::Bool(_) | Expr::Path(_) => {}
+            Expr::Call { func, args, .. } => {
+                self.expr(func);
+                for a in args {
+                    self.expr(a);
+                }
+            }
+            Expr::MethodCall { recv, name, args } => {
+                if MUTATING_METHODS.contains(&name.as_str()) {
+                    if let Expr::Path(n) = recv.as_ref() {
+                        self.touched.insert(n.clone());
+                        self.mut_touched.insert(n.clone());
+                    }
+                }
+                self.expr(recv);
+                for a in args {
+                    self.expr(a);
+                }
+            }
+            Expr::Field { recv, .. } => self.expr(recv),
+            Expr::Index { recv, idx } => {
+                self.expr(recv);
+                self.expr(idx);
+            }
+            Expr::Ref { mutable, inner } => {
+                if *mutable {
+                    if let Some(r) = expr_root_name(inner) {
+                        self.touched.insert(r.clone());
+                        self.mut_touched.insert(r);
+                    }
+                }
+                self.expr(inner);
+            }
+            Expr::Deref(x) | Expr::Unary(_, x) | Expr::Cast(x, _) | Expr::Try(x) => {
+                self.expr(x)
+            }
+            Expr::Binary(_, a, b) | Expr::Range(a, b) => {
+                self.expr(a);
+                self.expr(b);
+            }
+            Expr::Block(stmts) | Expr::Loop(stmts) => self.stmts(stmts),
+            Expr::If { cond, then, els } => {
+                self.expr(cond);
+                self.stmts(then);
+                if let Some(el) = els {
+                    self.expr(el);
+                }
+            }
+            Expr::While { cond, body } => {
+                self.expr(cond);
+                self.stmts(body);
+            }
+            Expr::For { var, iter, body } => {
+                self.bind(var);
+                self.expr(iter);
+                self.stmts(body);
+            }
+            Expr::Match { scrutinee, arms } => {
+                self.expr(scrutinee);
+                for arm in arms {
+                    if let Pattern::Variant { bindings, .. } = &arm.pattern {
+                        for b in bindings {
+                            if b != "_" {
+                                self.bind(b);
+                            }
+                        }
+                    }
+                    self.stmts(&arm.stmts);
+                    if let Some(t) = &arm.tail {
+                        self.expr(t);
+                    }
+                }
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, f) in fields {
+                    self.expr(f);
+                }
+            }
+            Expr::BuiltinPrint { args, .. } => {
+                for a in args {
+                    self.expr(a);
+                }
+            }
+            Expr::Tuple(es) | Expr::Array(es) => {
+                for x in es {
+                    self.expr(x);
+                }
+            }
+        }
+    }
+}
+
+fn collect_alias_facts(f: &FnItem) -> FnAliasFacts {
+    let mut scan = AliasScan {
+        bind_count: HashMap::new(),
+        assign_count: HashMap::new(),
+        touched: HashSet::new(),
+        mut_touched: HashSet::new(),
+        lets: Vec::new(),
+        has_exit: false,
+    };
+    for p in &f.params {
+        scan.bind(&p.name);
+    }
+    scan.stmts(&f.body);
+    let single = |scan: &AliasScan, n: &str| scan.bind_count.get(n) == Some(&1);
+    let mut fold_src = HashMap::new();
+    let mut zero_init = HashSet::new();
+    for (name, init) in &scan.lets {
+        if matches!(alias_unwrap(init), Expr::Int(v) if v == "0") && single(&scan, name) {
+            zero_init.insert(name.clone());
+        }
+        if let Expr::MethodCall { recv, name: m, args } = alias_unwrap(init) {
+            if m == "to_ascii_lowercase" && args.is_empty() {
+                let src = match recv.as_ref() {
+                    Expr::Path(n) => Some(n.as_str()),
+                    Expr::Ref {
+                        mutable: false,
+                        inner,
+                    } => alias_path(inner),
+                    _ => None,
+                };
+                if let Some(src) = src {
+                    if src != name
+                        && single(&scan, name)
+                        && single(&scan, src)
+                        && !scan.touched.contains(name)
+                        && !scan.touched.contains(src)
+                    {
+                        fold_src.insert(name.clone(), src.to_string());
+                    }
+                }
+            }
+        }
+    }
+    FnAliasFacts {
+        fold_src,
+        zero_init,
+        bind_count: scan.bind_count,
+        assign_count: scan.assign_count,
+        touched: scan.touched,
+        mut_touched: scan.mut_touched,
+    }
+}
+
+/// Whether every `writeln_str`-family piece naming `alias`
+/// in `stmts` is dominated by the alias `let` (bound in the
+/// same statement list before the site, or in an enclosing
+/// list). A site outside the binding's scope would read a
+/// stale slice from a previous iteration while `term`
+/// describes the current part, so it disqualifies the alias.
+fn alias_writeln_dominated(stmts: &[Stmt], alias: &str) -> bool {
+    fn expr_ok(e: &Expr, alias: &str, bound: bool) -> bool {
+        match e {
+            Expr::BuiltinPrint { name, args } => {
+                let is_piece = name.starts_with("writeln_str");
+                if is_piece && args.len() == 2 && alias_path(&args[1]) == Some(alias) && !bound {
+                    return false;
+                }
+                args.iter().all(|a| expr_ok(a, alias, bound))
+            }
+            Expr::Call { func, args, .. } => {
+                expr_ok(func, alias, bound) && args.iter().all(|a| expr_ok(a, alias, bound))
+            }
+            Expr::MethodCall { recv, args, .. } => {
+                expr_ok(recv, alias, bound) && args.iter().all(|a| expr_ok(a, alias, bound))
+            }
+            Expr::Field { recv, .. } => expr_ok(recv, alias, bound),
+            Expr::Index { recv, idx } => expr_ok(recv, alias, bound) && expr_ok(idx, alias, bound),
+            Expr::Ref { inner, .. } => expr_ok(inner, alias, bound),
+            Expr::Deref(x) | Expr::Unary(_, x) | Expr::Cast(x, _) | Expr::Try(x) => {
+                expr_ok(x, alias, bound)
+            }
+            Expr::Binary(_, a, b) | Expr::Range(a, b) => {
+                expr_ok(a, alias, bound) && expr_ok(b, alias, bound)
+            }
+            Expr::Block(ss) | Expr::Loop(ss) => stmts_ok(ss, alias, bound),
+            Expr::If { cond, then, els } => {
+                expr_ok(cond, alias, bound)
+                    && stmts_ok(then, alias, bound)
+                    && els.as_ref().map_or(true, |el| expr_ok(el, alias, bound))
+            }
+            Expr::While { cond, body } => expr_ok(cond, alias, bound) && stmts_ok(body, alias, bound),
+            Expr::For { iter, body, .. } => {
+                expr_ok(iter, alias, bound) && stmts_ok(body, alias, bound)
+            }
+            Expr::Match { scrutinee, arms } => {
+                expr_ok(scrutinee, alias, bound)
+                    && arms.iter().all(|arm| {
+                        stmts_ok(&arm.stmts, alias, bound)
+                            && arm.tail.as_ref().map_or(true, |t| expr_ok(t, alias, bound))
+                    })
+            }
+            Expr::StructLit { fields, .. } => {
+                fields.iter().all(|(_, f)| expr_ok(f, alias, bound))
+            }
+            Expr::Tuple(es) | Expr::Array(es) => es.iter().all(|x| expr_ok(x, alias, bound)),
+            _ => true,
+        }
+    }
+    fn stmts_ok(stmts: &[Stmt], alias: &str, mut bound: bool) -> bool {
+        for st in stmts {
+            match st {
+                Stmt::Let { name, init, .. } => {
+                    if let Some(e) = init {
+                        if !expr_ok(e, alias, bound) {
+                            return false;
+                        }
+                    }
+                    if name == alias {
+                        bound = true;
+                    }
+                }
+                Stmt::Return(e) => {
+                    if let Some(e) = e {
+                        if !expr_ok(e, alias, bound) {
+                            return false;
+                        }
+                    }
+                }
+                Stmt::Expr(e) => {
+                    if !expr_ok(e, alias, bound) {
+                        return false;
+                    }
+                }
+                Stmt::Assign { target, value } => {
+                    let tok = match target {
+                        AssignTarget::Field { recv, .. } => expr_ok(recv, alias, bound),
+                        AssignTarget::Index { recv, idx } => {
+                            expr_ok(recv, alias, bound) && expr_ok(idx, alias, bound)
+                        }
+                        AssignTarget::Deref(x) => expr_ok(x, alias, bound),
+                        AssignTarget::Path(_) => true,
+                    };
+                    if !tok || !expr_ok(value, alias, bound) {
+                        return false;
+                    }
+                }
+                Stmt::Break | Stmt::Continue | Stmt::Release(_) => {}
+            }
+        }
+        true
+    }
+    stmts_ok(stmts, alias, false)
+}
+
+/// Proven -i slice aliases for one `split_terminator("\n")`
+/// loop (muse 51908): `recv` is the folded text, `var` the
+/// part variable. Returns the alias names whose span merge
+/// is proven (see the `BUFWRITER_HELPER` note); every other
+/// shape returns empty and keeps `rsa_buf_write_ln`.
+fn span_alias_names(
+    body: &[Stmt],
+    var: &str,
+    recv_name: Option<&str>,
+    facts: Option<&FnAliasFacts>,
+) -> Vec<String> {
+    let (Some(recv), Some(facts)) = (recv_name, facts) else {
+        return Vec::new();
+    };
+    let Some(text) = facts.fold_src.get(recv) else {
+        return Vec::new();
+    };
+    // The offset step must be the body's last statement
+    // (borrow releases aside): unconditional, once per
+    // iteration, after every alias binding and writeln.
+    let Some(Stmt::Assign {
+        target: AssignTarget::Path(offset),
+        value: step,
+    }) = body.iter().rev().find(|st| !matches!(st, Stmt::Release(_)))
+    else {
+        return Vec::new();
+    };
+    if !alias_is_offset_step(step, offset, var)
+        || !facts.zero_init.contains(offset)
+        || facts.bind_count.get(offset) != Some(&1)
+        || facts.assign_count.get(offset) != Some(&1)
+        || facts.mut_touched.contains(offset)
+    {
+        return Vec::new();
+    }
+    let mut scan = AliasScan {
+        bind_count: HashMap::new(),
+        assign_count: HashMap::new(),
+        touched: HashSet::new(),
+        mut_touched: HashSet::new(),
+        lets: Vec::new(),
+        has_exit: false,
+    };
+    scan.stmts(body);
+    if scan.has_exit {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (name, init) in &scan.lets {
+        let inner = match alias_unwrap(init) {
+            Expr::Ref {
+                mutable: false,
+                inner,
+            } => inner.as_ref(),
+            other => other,
+        };
+        let Expr::Index { recv: srecv, idx } = inner else {
+            continue;
+        };
+        let Expr::Range(lo, hi) = idx.as_ref() else {
+            continue;
+        };
+        if alias_path(srecv) != Some(text.as_str())
+            || alias_path(lo) != Some(offset.as_str())
+            || !alias_is_offset_plus_len(hi, offset, var)
+            || name == var
+            || name == recv
+            || name == text
+            || name == offset
+            || facts.bind_count.get(name) != Some(&1)
+            || facts.assign_count.get(name).is_some()
+            || facts.touched.contains(name)
+            || !alias_writeln_dominated(body, name)
+        {
+            continue;
+        }
+        if !out.contains(name) {
+            out.push(name.clone());
+        }
+    }
+    out
 }
 
 fn fused_needle_key(arg: &Expr) -> Option<FusedNeedleKey> {
@@ -15602,6 +16104,9 @@ fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<Str
     let locals = collect_locals(f);
     // S07 fix: which locals the frontend can prove are strings.
     let local_strs = collect_local_strs(f, cur, cx);
+    // Muse 51908: alias facts over the desugared body for
+    // the -i span merge; popped after the body lowers.
+    cx.alias_facts.borrow_mut().push(collect_alias_facts(f));
     let mut s = String::new();
     s.push_str("fn ");
     s.push_str(mangled);
@@ -15634,8 +16139,19 @@ fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<Str
     }
     s.push_str(" {\n");
     let in_main = mangled == "main";
+    let mut body_err: Option<RsaError> = None;
     for stmt in &f.body {
-        s.push_str(&lower_stmt(stmt, 1, in_main, &ret_ty, mangled, cur, &locals, &local_strs, cx)?);
+        match lower_stmt(stmt, 1, in_main, &ret_ty, mangled, cur, &locals, &local_strs, cx) {
+            Ok(text) => s.push_str(&text),
+            Err(e) => {
+                body_err = Some(e);
+                break;
+            }
+        }
+    }
+    cx.alias_facts.borrow_mut().pop();
+    if let Some(e) = body_err {
+        return Err(e);
     }
     let ends_returning = match f.body.last() {
         Some(Stmt::Return(_)) => true,
@@ -16135,7 +16651,7 @@ fn lower_expr_stmt(
                         stack
                             .iter()
                             .rev()
-                            .find(|c| &c.var == v)
+                            .find(|c| &c.var == v || c.aliases.iter().any(|a| a == v))
                             .map(|c| c.idx.clone())
                     };
                     if let Some(idx) = idx {
@@ -16763,6 +17279,15 @@ fn lower_for_split_terminator(
     // (the writeln newline is the byte already after the part)
     // over an untouched variable/receiver pair.
     let span_ok = sep_byte == Some(10) && !split_touched;
+    // Muse 51908: proven -i slice aliases (`oline`) merge
+    // with the same separator index; unproven shapes keep
+    // `rsa_buf_write_ln`.
+    let span_aliases = if span_ok {
+        let stack = cx.alias_facts.borrow();
+        span_alias_names(body, var, recv_name, stack.last())
+    } else {
+        Vec::new()
+    };
     let mut names: Vec<String> = Vec::new();
     let alloc = |suffix: &str, names: &mut Vec<String>| -> String {
         let mut name = format!("__s09_{var}_{suffix}{seq_suffix}");
@@ -17169,6 +17694,7 @@ fn lower_for_split_terminator(
         cx.span_merge.borrow_mut().push(SpanMergeCtx {
             var: var.to_string(),
             idx: idx_n.clone(),
+            aliases: span_aliases.clone(),
         });
     }
     if !needle_names.is_empty() {
@@ -19043,6 +19569,69 @@ mod tests {
             "{sla2}"
         );
         assert!(!sla2.contains("rsa_buf_write_ln_span(&__bw_out_buf"), "{sla2}");
+    }
+
+    #[test]
+    fn emits_span_merge_ioline_alias_51908() {
+        // muse 51908: the -i shape -- folded split_terminator
+        // loop, offset tracking the part start, oline sliced
+        // from the source text at that offset -- merges the
+        // writeln span with the loop separator index, plain
+        // and prefixed. A suffix piece keeps its byte form.
+        let sla = emit(
+            "use std::io::Write; fn scan_folded(text: String, pattern: &str) -> i64 { let folded = text.to_ascii_lowercase(); let mut hits: i64 = 0; let mut offset: usize = 0; let mut out = std::io::BufWriter::new(std::io::stdout()); for fline in folded.split_terminator(\"\\n\") { if fline.contains(pattern) { hits = hits + 1; let oline = &text[offset..offset + fline.len()]; writeln!(out, \"{}\", oline); writeln!(out, \"{}:{}\", hits, oline); writeln!(out, \"{}x\", oline); } offset = offset + fline.len() + 1; } out.flush(); return hits; } fn main() -> i32 { return 0; }",
+        );
+        assert_eq!(
+            sla.matches("rsa_buf_write_ln_span(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, oline, __s09_fline_idx")
+                .count(),
+            2,
+            "{sla}"
+        );
+        assert!(
+            !sla.contains("rsa_buf_write_ln(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, oline);"),
+            "{sla}"
+        );
+        // Suffix piece: byte form, not the span merge.
+        assert!(sla.contains("rsa_buf_write_b_ln(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, oline, 120);"), "{sla}");
+    }
+
+    #[test]
+    fn span_merge_ioline_unproven_shapes_keep_write_ln_51908() {
+        // muse 51908: every unproven alias shape keeps
+        // rsa_buf_write_ln -- nonzero offset init, slice from
+        // a different source than the fold input, a step that
+        // is not len + 1, a conditional step, a touched
+        // source text, and a continue that could skip the
+        // step.
+        let head = "use std::io::Write; fn scan_folded(text: String, pattern: &str) -> i64 { ";
+        let tail = " } fn bump(x: &mut usize) { *x = *x + 1; } fn main() -> i32 { return 0; }";
+        let cases = [
+            // offset starts at 1: oline is not the part span.
+            "let folded = text.to_ascii_lowercase(); let mut offset: usize = 1; let mut out = std::io::BufWriter::new(std::io::stdout()); for fline in folded.split_terminator(\"\\n\") { if fline.contains(pattern) { let oline = &text[offset..offset + fline.len()]; writeln!(out, \"{}\", oline); } offset = offset + fline.len() + 1; } out.flush(); return 0;",
+            // slice source is not the fold input.
+            "let other: String = format!(\"zz\\n\"); let folded = text.to_ascii_lowercase(); let mut offset: usize = 0; let mut out = std::io::BufWriter::new(std::io::stdout()); for fline in folded.split_terminator(\"\\n\") { if fline.contains(pattern) { let oline = &other[offset..offset + fline.len()]; writeln!(out, \"{}\", oline); } offset = offset + fline.len() + 1; } out.flush(); return 0;",
+            // step is len + 2, not the next part start.
+            "let folded = text.to_ascii_lowercase(); let mut offset: usize = 0; let mut out = std::io::BufWriter::new(std::io::stdout()); for fline in folded.split_terminator(\"\\n\") { if fline.contains(pattern) { let oline = &text[offset..offset + fline.len()]; writeln!(out, \"{}\", oline); } offset = offset + fline.len() + 2; } out.flush(); return 0;",
+            // conditional step: offset may not track the part.
+            "let folded = text.to_ascii_lowercase(); let mut offset: usize = 0; let mut out = std::io::BufWriter::new(std::io::stdout()); for fline in folded.split_terminator(\"\\n\") { if fline.contains(pattern) { let oline = &text[offset..offset + fline.len()]; writeln!(out, \"{}\", oline); offset = offset + fline.len() + 1; } } out.flush(); return 0;",
+            // source text touched after the fold.
+            "let mut text2: String = format!(\"a\\n\"); let folded = text2.to_ascii_lowercase(); text2.push_str(\"b\"); let mut offset: usize = 0; let mut out = std::io::BufWriter::new(std::io::stdout()); for fline in folded.split_terminator(\"\\n\") { if fline.contains(pattern) { let oline = &text2[offset..offset + fline.len()]; writeln!(out, \"{}\", oline); } offset = offset + fline.len() + 1; } out.flush(); return 0;",
+            // offset handed out as &mut in the body.
+            "let folded = text.to_ascii_lowercase(); let mut offset: usize = 0; let mut out = std::io::BufWriter::new(std::io::stdout()); for fline in folded.split_terminator(\"\\n\") { if fline.contains(pattern) { let oline = &text[offset..offset + fline.len()]; writeln!(out, \"{}\", oline); } bump(&mut offset); offset = offset + fline.len() + 1; } out.flush(); return 0;",
+            // continue could skip the offset step.
+            "let folded = text.to_ascii_lowercase(); let mut offset: usize = 0; let mut out = std::io::BufWriter::new(std::io::stdout()); for fline in folded.split_terminator(\"\\n\") { if fline.contains(pattern) { let oline = &text[offset..offset + fline.len()]; writeln!(out, \"{}\", oline); continue; } offset = offset + fline.len() + 1; } out.flush(); return 0;",
+        ];
+        for body in cases {
+            let sla = emit(&format!("{head}{body}{tail}"));
+            assert!(
+                sla.contains("rsa_buf_write_ln(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, oline);"),
+                "{sla}"
+            );
+            assert!(
+                !sla.contains("rsa_buf_write_ln_span(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, oline"),
+                "{sla}"
+            );
+        }
     }
 
     #[test]

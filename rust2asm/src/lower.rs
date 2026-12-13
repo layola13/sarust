@@ -739,8 +739,20 @@ const INDEX_OF_HELPER: &str = r#"fn rsa_str_index_of(s: Str, ndl: Str, from: u64
 /// vs 2.2s per-line println, muse 49623 probes). The writer is
 /// three synthetic bindings (the split-iterator shape): a
 /// `Vec<u64>` word buffer, a position, and a capacity. The
-/// buffer grows lazily in tiers (128 / 512 / 8192 bytes, the
-/// last being the native BufWriter default capacity): muse
+/// buffer grows lazily in tiers (128 / 512 / 8192 bytes, then
+/// 65536 once a writer has proven bulk by filling 8192; muse
+/// 51373 decomposition of the high-density cell: output
+/// assembly ~0.40s of the ~0.87s plain 100MB total, the
+/// largest wall, ahead of read/validate ~0.165s and
+/// split+contains ~0.20s; a bytes_buffer backend with bulk
+/// integer rendering tied the plain cell but lost `-n` and
+/// the small-writer probe, so the Vec buffer stays and its
+/// append path is tightened instead: reserve check inlined
+/// in the write helpers, copy is a word loop plus one
+/// overlapping tail word instead of a byte tail, and integers
+/// render bulk backwards into the buffer in one pass instead
+/// of recursive per-digit push_byte -- the `-n` integer
+/// prefix measured ~0.50s/1.56M lines recursively): muse
 /// 51062 decomposition measured eager construction (1024 zero
 /// words pushed at `BufWriter::new`, muse 50531) at
 /// ~0.12-0.19s per 5000 writers that never write and ~0.18s
@@ -807,64 +819,67 @@ fn rsa_buf_reserve(buf: &Vec<u64>, pos: &i64, cap: &i64, add: i64) -> bool {
         rsa_buf_grow(buf, cap, 1024);
         return true;
     };
+    if need <= 65536 {
+        rsa_buf_grow(buf, cap, 8192);
+        return true;
+    };
     rsa_buf_flush(buf, pos, cap);
-    if add > 8192 {
+    if add > 65536 {
         return false;
     };
-    rsa_buf_grow(buf, cap, 1024);
+    rsa_buf_grow(buf, cap, 8192);
     return true;
 }
-fn rsa_buf_write(buf: &Vec<u64>, pos: &i64, cap: &i64, s: Str) {
-    if !rsa_buf_reserve(buf, pos, cap, s.len as i64) {
-        sa_io_write_all(sa_io_stdout(), s.ptr as ptr, s.len);
-        return;
-    };
+fn rsa_buf_copy(buf: &Vec<u64>, pos: &i64, s: Str) {
     let p: u64 = (*pos) as u64;
     let q = &buf[0];
     let bp = q as u64;
-    let words: u64 = s.len / 8;
-    let sw: &[u64] = __slice_view(s.ptr as ptr, words);
-    let dw: &[u64] = __slice_view((bp + p) as ptr, words);
-    let i: u64 = 0;
-    while i < words {
-        dw[i] = sw[i];
-        i = i + 1;
-    }
-    let view = __slice_view(s.ptr as ptr, s.len);
-    let dv = __slice_view((bp + p) as ptr, s.len);
-    let j: u64 = words * 8;
-    while j < s.len {
-        dv[j] = view[j];
-        j = j + 1;
-    }
+    if s.len >= 8 {
+        let words: u64 = s.len / 8;
+        let sw: &[u64] = __slice_view(s.ptr as ptr, words);
+        let dw: &[u64] = __slice_view((bp + p) as ptr, words);
+        let i: u64 = 0;
+        while i < words {
+            dw[i] = sw[i];
+            i = i + 1;
+        }
+        let tail: u64 = s.len - 8;
+        let tw: &[u64] = __slice_view((s.ptr + tail) as ptr, 1);
+        let tdw: &[u64] = __slice_view((bp + p + tail) as ptr, 1);
+        tdw[0] = tw[0];
+    } else {
+        let view = __slice_view(s.ptr as ptr, s.len);
+        let dv = __slice_view((bp + p) as ptr, s.len);
+        let j: u64 = 0;
+        while j < s.len {
+            dv[j] = view[j];
+            j = j + 1;
+        }
+    };
     *pos = (*pos) + s.len as i64;
 }
-fn rsa_buf_write_ln(buf: &Vec<u64>, pos: &i64, cap: &i64, s: Str) {
-    if !rsa_buf_reserve(buf, pos, cap, s.len as i64 + 1) {
-        sa_io_write_all(sa_io_stdout(), s.ptr as ptr, s.len);
-        sa_io_write_all(sa_io_stdout(), STR_PTR("\n") as ptr, 1);
-        return;
+fn rsa_buf_write(buf: &Vec<u64>, pos: &i64, cap: &i64, s: Str) {
+    if (*pos) + s.len as i64 > (*cap) {
+        if !rsa_buf_reserve(buf, pos, cap, s.len as i64) {
+            sa_io_write_all(sa_io_stdout(), s.ptr as ptr, s.len);
+            return;
+        };
     };
-    let p: u64 = (*pos) as u64;
+    rsa_buf_copy(buf, pos, s);
+}
+fn rsa_buf_write_ln(buf: &Vec<u64>, pos: &i64, cap: &i64, s: Str) {
+    if (*pos) + s.len as i64 + 1 > (*cap) {
+        if !rsa_buf_reserve(buf, pos, cap, s.len as i64 + 1) {
+            sa_io_write_all(sa_io_stdout(), s.ptr as ptr, s.len);
+            sa_io_write_all(sa_io_stdout(), STR_PTR("\n") as ptr, 1);
+            return;
+        };
+    };
+    rsa_buf_copy(buf, pos, s);
     let q = &buf[0];
-    let bp = q as u64;
-    let words: u64 = s.len / 8;
-    let sw: &[u64] = __slice_view(s.ptr as ptr, words);
-    let dw: &[u64] = __slice_view((bp + p) as ptr, words);
-    let i: u64 = 0;
-    while i < words {
-        dw[i] = sw[i];
-        i = i + 1;
-    }
-    let view = __slice_view(s.ptr as ptr, s.len);
-    let dv = __slice_view((bp + p) as ptr, s.len + 1);
-    let j: u64 = words * 8;
-    while j < s.len {
-        dv[j] = view[j];
-        j = j + 1;
-    }
-    dv[s.len] = 10;
-    *pos = (*pos) + s.len as i64 + 1;
+    let dv = __slice_view((q as u64) as ptr, (*cap) as u64);
+    dv[(*pos) as u64] = 10;
+    *pos = (*pos) + 1;
 }
 fn rsa_buf_push_byte(buf: &Vec<u64>, pos: &i64, cap: &i64, b: u8) {
     if (*pos) >= (*cap) {
@@ -874,36 +889,70 @@ fn rsa_buf_push_byte(buf: &Vec<u64>, pos: &i64, cap: &i64, b: u8) {
             rsa_buf_grow(buf, cap, 64);
         } else if (*cap) < 8192 {
             rsa_buf_grow(buf, cap, 1024);
+        } else if (*cap) < 65536 {
+            rsa_buf_grow(buf, cap, 8192);
         } else {
             rsa_buf_flush(buf, pos, cap);
         };
     };
     let q = &buf[0];
-    let dv = __slice_view((q as u64) as ptr, 8192);
+    let dv = __slice_view((q as u64) as ptr, (*cap) as u64);
     dv[(*pos) as u64] = b;
     *pos = (*pos) + 1;
 }
-fn rsa_buf_write_u64(buf: &Vec<u64>, pos: &i64, cap: &i64, v: u64) {
-    if v >= 10 {
-        rsa_buf_write_u64(buf, pos, cap, v / 10);
+fn rsa_buf_write_mag(buf: &Vec<u64>, pos: &i64, cap: &i64, v: u64, neg: bool, ln: bool) {
+    let digits: i64 = 1;
+    let t: u64 = v;
+    while t >= 10 {
+        t = t / 10;
+        digits = digits + 1;
+    }
+    let total: i64 = digits;
+    if neg { total = total + 1; };
+    if ln { total = total + 1; };
+    if (*pos) + total > (*cap) {
+        rsa_buf_reserve(buf, pos, cap, total);
     };
-    rsa_buf_push_byte(buf, pos, cap, (48 + (v % 10)) as u8);
+    let q = &buf[0];
+    let dv = __slice_view((q as u64) as ptr, (*cap) as u64);
+    let k: u64 = (*pos) as u64 + total as u64;
+    if ln {
+        k = k - 1;
+        dv[k] = 10;
+    };
+    let m: u64 = v;
+    while m >= 10 {
+        k = k - 1;
+        dv[k] = (48 + (m % 10)) as u8;
+        m = m / 10;
+    }
+    k = k - 1;
+    dv[k] = (48 + m) as u8;
+    if neg {
+        k = k - 1;
+        dv[k] = 45;
+    };
+    *pos = (*pos) + total;
+}
+fn rsa_buf_write_u64(buf: &Vec<u64>, pos: &i64, cap: &i64, v: u64) {
+    rsa_buf_write_mag(buf, pos, cap, v, false, false);
 }
 fn rsa_buf_write_i64(buf: &Vec<u64>, pos: &i64, cap: &i64, v: i64) {
     if v < 0 {
-        rsa_buf_push_byte(buf, pos, cap, 45);
-        rsa_buf_write_u64(buf, pos, cap, (0 - (v + 1)) as u64 + 1);
+        rsa_buf_write_mag(buf, pos, cap, (0 - (v + 1)) as u64 + 1, true, false);
     } else {
-        rsa_buf_write_u64(buf, pos, cap, v as u64);
+        rsa_buf_write_mag(buf, pos, cap, v as u64, false, false);
     };
 }
 fn rsa_buf_write_u64_ln(buf: &Vec<u64>, pos: &i64, cap: &i64, v: u64) {
-    rsa_buf_write_u64(buf, pos, cap, v);
-    rsa_buf_push_byte(buf, pos, cap, 10);
+    rsa_buf_write_mag(buf, pos, cap, v, false, true);
 }
 fn rsa_buf_write_i64_ln(buf: &Vec<u64>, pos: &i64, cap: &i64, v: i64) {
-    rsa_buf_write_i64(buf, pos, cap, v);
-    rsa_buf_push_byte(buf, pos, cap, 10);
+    if v < 0 {
+        rsa_buf_write_mag(buf, pos, cap, (0 - (v + 1)) as u64 + 1, true, true);
+    } else {
+        rsa_buf_write_mag(buf, pos, cap, v as u64, false, true);
+    };
 }
 "#;
 /// Direct-stdout piece helpers (muse 50531, scratch assembly
@@ -953,21 +1002,28 @@ fn rsa_out_copy(buf: &Vec<u64>, pos: &i64, s: Str) {
     let p: u64 = (*pos) as u64;
     let q = &buf[0];
     let bp = q as u64;
-    let words: u64 = s.len / 8;
-    let sw: &[u64] = __slice_view(s.ptr as ptr, words);
-    let dw: &[u64] = __slice_view((bp + p) as ptr, words);
-    let i: u64 = 0;
-    while i < words {
-        dw[i] = sw[i];
-        i = i + 1;
-    }
-    let view = __slice_view(s.ptr as ptr, s.len);
-    let dv = __slice_view((bp + p) as ptr, s.len);
-    let j: u64 = words * 8;
-    while j < s.len {
-        dv[j] = view[j];
-        j = j + 1;
-    }
+    if s.len >= 8 {
+        let words: u64 = s.len / 8;
+        let sw: &[u64] = __slice_view(s.ptr as ptr, words);
+        let dw: &[u64] = __slice_view((bp + p) as ptr, words);
+        let i: u64 = 0;
+        while i < words {
+            dw[i] = sw[i];
+            i = i + 1;
+        }
+        let tail: u64 = s.len - 8;
+        let tw: &[u64] = __slice_view((s.ptr + tail) as ptr, 1);
+        let tdw: &[u64] = __slice_view((bp + p + tail) as ptr, 1);
+        tdw[0] = tw[0];
+    } else {
+        let view = __slice_view(s.ptr as ptr, s.len);
+        let dv = __slice_view((bp + p) as ptr, s.len);
+        let j: u64 = 0;
+        while j < s.len {
+            dv[j] = view[j];
+            j = j + 1;
+        }
+    };
     *pos = (*pos) + s.len as i64;
 }
 fn rsa_out_byte(buf: &Vec<u64>, pos: &i64, b: u8) {
@@ -983,30 +1039,59 @@ fn rsa_out_copy_ln(buf: &Vec<u64>, pos: &i64, s: Str) {
     rsa_out_copy(buf, pos, s);
     rsa_out_byte(buf, pos, 10);
 }
-fn rsa_out_digits(buf: &Vec<u64>, pos: &i64, v: u64) {
-    if v >= 10 {
-        rsa_out_digits(buf, pos, v / 10);
+fn rsa_out_mag(buf: &Vec<u64>, pos: &i64, v: u64, neg: bool, ln: bool) {
+    let digits: i64 = 1;
+    let t: u64 = v;
+    while t >= 10 {
+        t = t / 10;
+        digits = digits + 1;
+    }
+    let total: i64 = digits;
+    if neg { total = total + 1; };
+    if ln { total = total + 1; };
+    if (*pos) + total > 128 {
+        rsa_out_flush(buf, pos);
     };
-    rsa_out_byte(buf, pos, (48 + (v % 10)) as u8);
+    let q = &buf[0];
+    let dv = __slice_view((q as u64) as ptr, 128);
+    let k: u64 = (*pos) as u64 + total as u64;
+    if ln {
+        k = k - 1;
+        dv[k] = 10;
+    };
+    let m: u64 = v;
+    while m >= 10 {
+        k = k - 1;
+        dv[k] = (48 + (m % 10)) as u8;
+        m = m / 10;
+    }
+    k = k - 1;
+    dv[k] = (48 + m) as u8;
+    if neg {
+        k = k - 1;
+        dv[k] = 45;
+    };
+    *pos = (*pos) + total;
 }
 fn rsa_out_u64(buf: &Vec<u64>, pos: &i64, v: u64) {
-    rsa_out_digits(buf, pos, v);
+    rsa_out_mag(buf, pos, v, false, false);
 }
 fn rsa_out_i64(buf: &Vec<u64>, pos: &i64, v: i64) {
     if v < 0 {
-        rsa_out_byte(buf, pos, 45);
-        rsa_out_digits(buf, pos, (0 - (v + 1)) as u64 + 1);
+        rsa_out_mag(buf, pos, (0 - (v + 1)) as u64 + 1, true, false);
     } else {
-        rsa_out_digits(buf, pos, v as u64);
+        rsa_out_mag(buf, pos, v as u64, false, false);
     };
 }
 fn rsa_out_u64_ln(buf: &Vec<u64>, pos: &i64, v: u64) {
-    rsa_out_digits(buf, pos, v);
-    rsa_out_byte(buf, pos, 10);
+    rsa_out_mag(buf, pos, v, false, true);
 }
 fn rsa_out_i64_ln(buf: &Vec<u64>, pos: &i64, v: i64) {
-    rsa_out_i64(buf, pos, v);
-    rsa_out_byte(buf, pos, 10);
+    if v < 0 {
+        rsa_out_mag(buf, pos, (0 - (v + 1)) as u64 + 1, true, true);
+    } else {
+        rsa_out_mag(buf, pos, v as u64, false, true);
+    };
 }
 "#;
 /// Desugar helper for `.split()` (D-IMPL-4, muse 42833): `s.split(sep)`

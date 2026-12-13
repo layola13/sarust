@@ -185,3 +185,12 @@ refreshed: 2026-12-12 19:45:10 CST on 25027, source dir /media/vdb/ruili/sagrep-
 - driver branch on sarust remote: rust2asm-c-scan-50125 4e1202273b30659904f44501e1cd95a6959e6adb (ls-remote verified); lib 558/558
 - current readings per RESULT-50125.md: match15 15/15 + recursive 9/9 + -i 13/15 (2 registered DIFF) + prefix 14/14 + --files 8/8 + stdin 18/18 vs base + edge 105/105 vs base + corner 1080/1080 vs base; 100MB plain -c 0.866s (rg 0.165s, 5.2x), -i -c 1.019s (rg 0.316s, 3.2x), plain output 1.421s (rg 0.216s, 6.6x), -i output 1.974s (rg 0.367s, 5.4x), plain -n 2.076s (rg 0.370s, 5.6x), no-match plain -c 0.847s, same-round round-robin min of 5 under load 13.7-12.5; still slower than rg
 - excluded as before: corpora, binaries, *.o, caches
+
+## refresh13 (muse 51062)
+refreshed: 2026-12-13 09:23:37 CST on 25027, source dir /media/vdb/ruili/sagrep-rsa
+- sagrep.rsa unchanged: 864 lines, md5 77a86552ff0926f17d7bf2ee73358327
+- sagrep.sla replaced with emitted SLA from rust2asm-startout-51062 8e196990254ac7deabb09af1cca179e7ad64ce95 (lazy tiered BufWriter buffer + println statement scratch assembly; includes 50531 word-sized BufWriter 9c9725e): 1785 lines, md5 b65f0c8ce1f36bb82c67b0126884b529
+- RESULT-51062.md added: 111 lines, md5 073d0f352cdca432b5540717ee390c27 (startup/output wall record: BufWriter eager 8KB alloc + per-piece println writes; lazy tiered growth + statement scratch fix)
+- driver branch on sarust remote: rust2asm-startout-51062 8e196990254ac7deabb09af1cca179e7ad64ce95 (ls-remote verified); lib 560/560
+- current readings per RESULT-51062.md: sagrep base vs new full-chain matrix 25/25 MATCH (stdout+stderr+rc byte-identical); unit probes p_bufnew 0.066->0.008s, p_bufsmall 0.114->0.032s, p_printc 0.064->0.032s; sagrep -r plain/-c tree5000 0.215->0.165s (-23%), --files tree5000 med 0.116->0.067s, high100 plain/-c/-l neutral under load; still slower than rg
+- excluded as before: corpora, binaries, *.o, caches

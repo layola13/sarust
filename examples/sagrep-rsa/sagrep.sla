@@ -503,16 +503,13 @@ fn rsa_str_index_of(s: Str, ndl: Str, from: u64) -> i64 {
     return -1 as i64;
 }
 
-fn rsa_buf_new() -> Vec<u8> {
-    let buf: Vec<u8> = Vec::new();
-    let i: u64 = 0;
-    while i < 8192 {
+fn rsa_buf_grow(buf: &Vec<u64>, cap: &i64, words: u64) {
+    while buf.len() < words {
         buf.push(0);
-        i = i + 1;
     }
-    return buf;
+    *cap = words as i64 * 8;
 }
-fn rsa_buf_flush(buf: &Vec<u8>, pos: &i64) {
+fn rsa_buf_flush(buf: &Vec<u64>, pos: &i64, cap: &i64) {
     if (*pos) > 0 {
         let q = &buf[0];
         let bp = q as u64;
@@ -520,11 +517,32 @@ fn rsa_buf_flush(buf: &Vec<u8>, pos: &i64) {
         *pos = 0;
     };
 }
-fn rsa_buf_write(buf: &Vec<u8>, pos: &i64, s: Str) {
-    if (*pos) + s.len as i64 > 8192 {
-        rsa_buf_flush(buf, pos);
+fn rsa_buf_reserve(buf: &Vec<u64>, pos: &i64, cap: &i64, add: i64) -> bool {
+    let need: i64 = (*pos) + add;
+    if need <= (*cap) {
+        return true;
     };
-    if s.len > 8192 {
+    if need <= 128 {
+        rsa_buf_grow(buf, cap, 16);
+        return true;
+    };
+    if need <= 512 {
+        rsa_buf_grow(buf, cap, 64);
+        return true;
+    };
+    if need <= 8192 {
+        rsa_buf_grow(buf, cap, 1024);
+        return true;
+    };
+    rsa_buf_flush(buf, pos, cap);
+    if add > 8192 {
+        return false;
+    };
+    rsa_buf_grow(buf, cap, 1024);
+    return true;
+}
+fn rsa_buf_write(buf: &Vec<u64>, pos: &i64, cap: &i64, s: Str) {
+    if !rsa_buf_reserve(buf, pos, cap, s.len as i64) {
         sa_io_write_all(sa_io_stdout(), s.ptr as ptr, s.len);
         return;
     };
@@ -548,11 +566,8 @@ fn rsa_buf_write(buf: &Vec<u8>, pos: &i64, s: Str) {
     }
     *pos = (*pos) + s.len as i64;
 }
-fn rsa_buf_write_ln(buf: &Vec<u8>, pos: &i64, s: Str) {
-    if (*pos) + s.len as i64 + 1 > 8192 {
-        rsa_buf_flush(buf, pos);
-    };
-    if s.len + 1 > 8192 {
+fn rsa_buf_write_ln(buf: &Vec<u64>, pos: &i64, cap: &i64, s: Str) {
+    if !rsa_buf_reserve(buf, pos, cap, s.len as i64 + 1) {
         sa_io_write_all(sa_io_stdout(), s.ptr as ptr, s.len);
         sa_io_write_all(sa_io_stdout(), STR_PTR("\n") as ptr, 1);
         return;
@@ -578,34 +593,127 @@ fn rsa_buf_write_ln(buf: &Vec<u8>, pos: &i64, s: Str) {
     dv[s.len] = 10;
     *pos = (*pos) + s.len as i64 + 1;
 }
-fn rsa_buf_push_byte(buf: &Vec<u8>, pos: &i64, b: u8) {
-    if (*pos) >= 8192 {
-        rsa_buf_flush(buf, pos);
+fn rsa_buf_push_byte(buf: &Vec<u64>, pos: &i64, cap: &i64, b: u8) {
+    if (*pos) >= (*cap) {
+        if (*cap) < 128 {
+            rsa_buf_grow(buf, cap, 16);
+        } else if (*cap) < 512 {
+            rsa_buf_grow(buf, cap, 64);
+        } else if (*cap) < 8192 {
+            rsa_buf_grow(buf, cap, 1024);
+        } else {
+            rsa_buf_flush(buf, pos, cap);
+        };
     };
-    buf[(*pos) as u64] = b;
+    let q = &buf[0];
+    let dv = __slice_view((q as u64) as ptr, 8192);
+    dv[(*pos) as u64] = b;
     *pos = (*pos) + 1;
 }
-fn rsa_buf_write_u64(buf: &Vec<u8>, pos: &i64, v: u64) {
+fn rsa_buf_write_u64(buf: &Vec<u64>, pos: &i64, cap: &i64, v: u64) {
     if v >= 10 {
-        rsa_buf_write_u64(buf, pos, v / 10);
+        rsa_buf_write_u64(buf, pos, cap, v / 10);
     };
-    rsa_buf_push_byte(buf, pos, (48 + (v % 10)) as u8);
+    rsa_buf_push_byte(buf, pos, cap, (48 + (v % 10)) as u8);
 }
-fn rsa_buf_write_i64(buf: &Vec<u8>, pos: &i64, v: i64) {
+fn rsa_buf_write_i64(buf: &Vec<u64>, pos: &i64, cap: &i64, v: i64) {
     if v < 0 {
-        rsa_buf_push_byte(buf, pos, 45);
-        rsa_buf_write_u64(buf, pos, (0 - (v + 1)) as u64 + 1);
+        rsa_buf_push_byte(buf, pos, cap, 45);
+        rsa_buf_write_u64(buf, pos, cap, (0 - (v + 1)) as u64 + 1);
     } else {
-        rsa_buf_write_u64(buf, pos, v as u64);
+        rsa_buf_write_u64(buf, pos, cap, v as u64);
     };
 }
-fn rsa_buf_write_u64_ln(buf: &Vec<u8>, pos: &i64, v: u64) {
-    rsa_buf_write_u64(buf, pos, v);
-    rsa_buf_push_byte(buf, pos, 10);
+fn rsa_buf_write_u64_ln(buf: &Vec<u64>, pos: &i64, cap: &i64, v: u64) {
+    rsa_buf_write_u64(buf, pos, cap, v);
+    rsa_buf_push_byte(buf, pos, cap, 10);
 }
-fn rsa_buf_write_i64_ln(buf: &Vec<u8>, pos: &i64, v: i64) {
-    rsa_buf_write_i64(buf, pos, v);
-    rsa_buf_push_byte(buf, pos, 10);
+fn rsa_buf_write_i64_ln(buf: &Vec<u64>, pos: &i64, cap: &i64, v: i64) {
+    rsa_buf_write_i64(buf, pos, cap, v);
+    rsa_buf_push_byte(buf, pos, cap, 10);
+}
+
+fn rsa_out_begin() -> Vec<u64> {
+    let buf: Vec<u64> = Vec::new();
+    let i: u64 = 0;
+    while i < 16 {
+        buf.push(0);
+        i = i + 1;
+    }
+    return buf;
+}
+fn rsa_out_flush(buf: &Vec<u64>, pos: &i64) {
+    if (*pos) > 0 {
+        let q = &buf[0];
+        sa_io_write_all(sa_io_stdout(), (q as u64) as ptr, (*pos) as u64);
+        *pos = 0;
+    };
+}
+fn rsa_out_copy(buf: &Vec<u64>, pos: &i64, s: Str) {
+    if (*pos) + s.len as i64 > 128 {
+        rsa_out_flush(buf, pos);
+        if s.len > 128 {
+            sa_io_write_all(sa_io_stdout(), s.ptr as ptr, s.len);
+            return;
+        };
+    };
+    let p: u64 = (*pos) as u64;
+    let q = &buf[0];
+    let bp = q as u64;
+    let words: u64 = s.len / 8;
+    let sw: &[u64] = __slice_view(s.ptr as ptr, words);
+    let dw: &[u64] = __slice_view((bp + p) as ptr, words);
+    let i: u64 = 0;
+    while i < words {
+        dw[i] = sw[i];
+        i = i + 1;
+    }
+    let view = __slice_view(s.ptr as ptr, s.len);
+    let dv = __slice_view((bp + p) as ptr, s.len);
+    let j: u64 = words * 8;
+    while j < s.len {
+        dv[j] = view[j];
+        j = j + 1;
+    }
+    *pos = (*pos) + s.len as i64;
+}
+fn rsa_out_byte(buf: &Vec<u64>, pos: &i64, b: u8) {
+    if (*pos) >= 128 {
+        rsa_out_flush(buf, pos);
+    };
+    let q = &buf[0];
+    let dv = __slice_view((q as u64) as ptr, 128);
+    dv[(*pos) as u64] = b;
+    *pos = (*pos) + 1;
+}
+fn rsa_out_copy_ln(buf: &Vec<u64>, pos: &i64, s: Str) {
+    rsa_out_copy(buf, pos, s);
+    rsa_out_byte(buf, pos, 10);
+}
+fn rsa_out_digits(buf: &Vec<u64>, pos: &i64, v: u64) {
+    if v >= 10 {
+        rsa_out_digits(buf, pos, v / 10);
+    };
+    rsa_out_byte(buf, pos, (48 + (v % 10)) as u8);
+}
+fn rsa_out_u64(buf: &Vec<u64>, pos: &i64, v: u64) {
+    rsa_out_digits(buf, pos, v);
+}
+fn rsa_out_i64(buf: &Vec<u64>, pos: &i64, v: i64) {
+    if v < 0 {
+        rsa_out_byte(buf, pos, 45);
+        rsa_out_digits(buf, pos, (0 - (v + 1)) as u64 + 1);
+    } else {
+        rsa_out_digits(buf, pos, v as u64);
+    };
+}
+fn rsa_out_u64_ln(buf: &Vec<u64>, pos: &i64, v: u64) {
+    rsa_out_digits(buf, pos, v);
+    rsa_out_byte(buf, pos, 10);
+}
+fn rsa_out_i64_ln(buf: &Vec<u64>, pos: &i64, v: i64) {
+    rsa_out_i64(buf, pos, v);
+    rsa_out_byte(buf, pos, 10);
 }
 
 fn rsa_str_split_collect(s: Str, sep: Str) -> Vec<Str> {
@@ -906,8 +1014,14 @@ fn maybe_strip_dot(path: Str, strip: bool) -> Str {
 }
 
 fn usage() -> i32 {
-    println("{}", format("usage: sagrep [-r] [-n] [-i] [-c] [-F] [-l] PATTERN [FILE...]"));
-    println("{}", format("       sagrep --files DIR"));
+    let __s05_view_0_buf: Vec<u64> = rsa_out_begin();
+    let __s05_view_0_pos: i64 = 0;
+    rsa_out_copy_ln(&__s05_view_0_buf, &__s05_view_0_pos, Str { ptr: STR_PTR("usage: sagrep [-r] [-n] [-i] [-c] [-F] [-l] PATTERN [FILE...]") as u64, len: STR_LEN("usage: sagrep [-r] [-n] [-i] [-c] [-F] [-l] PATTERN [FILE...]") });
+    rsa_out_flush(&__s05_view_0_buf, &__s05_view_0_pos);
+    let __s05_view_1_buf: Vec<u64> = rsa_out_begin();
+    let __s05_view_1_pos: i64 = 0;
+    rsa_out_copy_ln(&__s05_view_1_buf, &__s05_view_1_pos, Str { ptr: STR_PTR("       sagrep --files DIR") as u64, len: STR_LEN("       sagrep --files DIR") });
+    rsa_out_flush(&__s05_view_1_buf, &__s05_view_1_pos);
     return 2;
 }
 
@@ -917,8 +1031,9 @@ fn scan_folded(text: Str, pattern: Str, name: Str, show_prefix: bool, show_numbe
     let hits: i64 = 0;
     let lineno: i64 = 0;
     let offset: u64 = 0;
-    let __bw_out_buf: Vec<u8> = rsa_buf_new();
+    let __bw_out_buf: Vec<u64> = Vec::new();
     let __bw_out_pos: i64 = 0;
+    let __bw_out_cap: i64 = 0;
     let __s09_fline_src_5: Str = Str { ptr: (folded).ptr, len: (folded).len };
     let __s09_fline_sep_5: Str = str_from_rune(10);
     let __s09_fline_start_5: u64 = 0;
@@ -1016,39 +1131,55 @@ fn scan_folded(text: Str, pattern: Str, name: Str, show_prefix: bool, show_numbe
             if (if (if (!count_only) { (!list_only) } else { false }) { (!binary) } else { false }) {
                 let oline = rsa_str_slice(text, (offset) as u64, ((offset + str_len(fline))) as u64);
                 if (if show_prefix { show_numbers } else { false }) {
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, name);
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR(":") as u64, len: STR_LEN(":") });
-                    rsa_buf_write_i64(&__bw_out_buf, &__bw_out_pos, (lineno) as i64);
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR(":") as u64, len: STR_LEN(":") });
-                    rsa_buf_write_ln(&__bw_out_buf, &__bw_out_pos, oline);
+                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, name);
+                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, Str { ptr: STR_PTR(":") as u64, len: STR_LEN(":") });
+                    rsa_buf_write_i64(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, (lineno) as i64);
+                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, Str { ptr: STR_PTR(":") as u64, len: STR_LEN(":") });
+                    rsa_buf_write_ln(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, oline);
                 } else if show_prefix {
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, name);
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR(":") as u64, len: STR_LEN(":") });
-                    rsa_buf_write_ln(&__bw_out_buf, &__bw_out_pos, oline);
+                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, name);
+                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, Str { ptr: STR_PTR(":") as u64, len: STR_LEN(":") });
+                    rsa_buf_write_ln(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, oline);
                 } else if show_numbers {
-                    rsa_buf_write_i64(&__bw_out_buf, &__bw_out_pos, (lineno) as i64);
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR(":") as u64, len: STR_LEN(":") });
-                    rsa_buf_write_ln(&__bw_out_buf, &__bw_out_pos, oline);
+                    rsa_buf_write_i64(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, (lineno) as i64);
+                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, Str { ptr: STR_PTR(":") as u64, len: STR_LEN(":") });
+                    rsa_buf_write_ln(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, oline);
                 } else {
-                    rsa_buf_write_ln(&__bw_out_buf, &__bw_out_pos, oline);
+                    rsa_buf_write_ln(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, oline);
                 };
             };
         };
         offset = ((offset + str_len(fline)) + 1);
     }
-    rsa_buf_flush(&__bw_out_buf, &__bw_out_pos);
+    rsa_buf_flush(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap);
     if list_only {
         if (hits > 0) {
-            println("{}", format("{}", name));
+            let __s05_view_0_buf: Vec<u64> = rsa_out_begin();
+            let __s05_view_0_pos: i64 = 0;
+            rsa_out_copy_ln(&__s05_view_0_buf, &__s05_view_0_pos, name);
+            rsa_out_flush(&__s05_view_0_buf, &__s05_view_0_pos);
         };
     } else if count_only {
         if show_prefix {
-            println("{}", format("{}:{}", name, hits));
+            let __s05_view_1_buf: Vec<u64> = rsa_out_begin();
+            let __s05_view_1_pos: i64 = 0;
+            rsa_out_copy(&__s05_view_1_buf, &__s05_view_1_pos, name);
+            rsa_out_copy(&__s05_view_1_buf, &__s05_view_1_pos, Str { ptr: STR_PTR(":") as u64, len: STR_LEN(":") });
+            rsa_out_i64_ln(&__s05_view_1_buf, &__s05_view_1_pos, (hits) as i64);
+            rsa_out_flush(&__s05_view_1_buf, &__s05_view_1_pos);
         } else {
-            println("{}", format("{}", hits));
+            let __s05_view_2_buf: Vec<u64> = rsa_out_begin();
+            let __s05_view_2_pos: i64 = 0;
+            rsa_out_i64_ln(&__s05_view_2_buf, &__s05_view_2_pos, (hits) as i64);
+            rsa_out_flush(&__s05_view_2_buf, &__s05_view_2_pos);
         };
     } else if (if binary { (hits > 0) } else { false }) {
-        println("{}", format("Binary file {} matches", name));
+        let __s05_view_3_buf: Vec<u64> = rsa_out_begin();
+        let __s05_view_3_pos: i64 = 0;
+        rsa_out_copy(&__s05_view_3_buf, &__s05_view_3_pos, Str { ptr: STR_PTR("Binary file ") as u64, len: STR_LEN("Binary file ") });
+        rsa_out_copy(&__s05_view_3_buf, &__s05_view_3_pos, name);
+        rsa_out_copy_ln(&__s05_view_3_buf, &__s05_view_3_pos, Str { ptr: STR_PTR(" matches") as u64, len: STR_LEN(" matches") });
+        rsa_out_flush(&__s05_view_3_buf, &__s05_view_3_pos);
     };
     return hits;
 }
@@ -1060,8 +1191,9 @@ fn scan(text: Str, pattern: Str, name: Str, show_prefix: bool, show_numbers: boo
     let binary: bool = (if (if (!count_only) { (!list_only) } else { false }) { rsa_str_contains(text, Str { ptr: STR_PTR("\0") as u64, len: STR_LEN("\0") }) } else { false });
     let hits: i64 = 0;
     let lineno: i64 = 0;
-    let __bw_out_buf: Vec<u8> = rsa_buf_new();
+    let __bw_out_buf: Vec<u64> = Vec::new();
     let __bw_out_pos: i64 = 0;
+    let __bw_out_cap: i64 = 0;
     let __s09_line_src_6: Str = Str { ptr: (text).ptr, len: (text).len };
     let __s09_line_sep_6: Str = str_from_rune(10);
     let __s09_line_start_6: u64 = 0;
@@ -1158,38 +1290,54 @@ fn scan(text: Str, pattern: Str, name: Str, show_prefix: bool, show_numbers: boo
             hits = (hits + 1);
             if (if (if (!count_only) { (!list_only) } else { false }) { (!binary) } else { false }) {
                 if (if show_prefix { show_numbers } else { false }) {
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, name);
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR(":") as u64, len: STR_LEN(":") });
-                    rsa_buf_write_i64(&__bw_out_buf, &__bw_out_pos, (lineno) as i64);
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR(":") as u64, len: STR_LEN(":") });
-                    rsa_buf_write_ln(&__bw_out_buf, &__bw_out_pos, line);
+                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, name);
+                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, Str { ptr: STR_PTR(":") as u64, len: STR_LEN(":") });
+                    rsa_buf_write_i64(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, (lineno) as i64);
+                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, Str { ptr: STR_PTR(":") as u64, len: STR_LEN(":") });
+                    rsa_buf_write_ln(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, line);
                 } else if show_prefix {
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, name);
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR(":") as u64, len: STR_LEN(":") });
-                    rsa_buf_write_ln(&__bw_out_buf, &__bw_out_pos, line);
+                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, name);
+                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, Str { ptr: STR_PTR(":") as u64, len: STR_LEN(":") });
+                    rsa_buf_write_ln(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, line);
                 } else if show_numbers {
-                    rsa_buf_write_i64(&__bw_out_buf, &__bw_out_pos, (lineno) as i64);
-                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR(":") as u64, len: STR_LEN(":") });
-                    rsa_buf_write_ln(&__bw_out_buf, &__bw_out_pos, line);
+                    rsa_buf_write_i64(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, (lineno) as i64);
+                    rsa_buf_write(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, Str { ptr: STR_PTR(":") as u64, len: STR_LEN(":") });
+                    rsa_buf_write_ln(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, line);
                 } else {
-                    rsa_buf_write_ln(&__bw_out_buf, &__bw_out_pos, line);
+                    rsa_buf_write_ln(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, line);
                 };
             };
         };
     }
-    rsa_buf_flush(&__bw_out_buf, &__bw_out_pos);
+    rsa_buf_flush(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap);
     if list_only {
         if (hits > 0) {
-            println("{}", format("{}", name));
+            let __s05_view_0_buf: Vec<u64> = rsa_out_begin();
+            let __s05_view_0_pos: i64 = 0;
+            rsa_out_copy_ln(&__s05_view_0_buf, &__s05_view_0_pos, name);
+            rsa_out_flush(&__s05_view_0_buf, &__s05_view_0_pos);
         };
     } else if count_only {
         if show_prefix {
-            println("{}", format("{}:{}", name, hits));
+            let __s05_view_1_buf: Vec<u64> = rsa_out_begin();
+            let __s05_view_1_pos: i64 = 0;
+            rsa_out_copy(&__s05_view_1_buf, &__s05_view_1_pos, name);
+            rsa_out_copy(&__s05_view_1_buf, &__s05_view_1_pos, Str { ptr: STR_PTR(":") as u64, len: STR_LEN(":") });
+            rsa_out_i64_ln(&__s05_view_1_buf, &__s05_view_1_pos, (hits) as i64);
+            rsa_out_flush(&__s05_view_1_buf, &__s05_view_1_pos);
         } else {
-            println("{}", format("{}", hits));
+            let __s05_view_2_buf: Vec<u64> = rsa_out_begin();
+            let __s05_view_2_pos: i64 = 0;
+            rsa_out_i64_ln(&__s05_view_2_buf, &__s05_view_2_pos, (hits) as i64);
+            rsa_out_flush(&__s05_view_2_buf, &__s05_view_2_pos);
         };
     } else if (if binary { (hits > 0) } else { false }) {
-        println("{}", format("Binary file {} matches", name));
+        let __s05_view_3_buf: Vec<u64> = rsa_out_begin();
+        let __s05_view_3_pos: i64 = 0;
+        rsa_out_copy(&__s05_view_3_buf, &__s05_view_3_pos, Str { ptr: STR_PTR("Binary file ") as u64, len: STR_LEN("Binary file ") });
+        rsa_out_copy(&__s05_view_3_buf, &__s05_view_3_pos, name);
+        rsa_out_copy_ln(&__s05_view_3_buf, &__s05_view_3_pos, Str { ptr: STR_PTR(" matches") as u64, len: STR_LEN(" matches") });
+        rsa_out_flush(&__s05_view_3_buf, &__s05_view_3_pos);
     };
     return hits;
 }
@@ -1439,23 +1587,24 @@ id_str(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_1)) as u64, len: STR_LEN(
 };
     match rsa_fs_read_dir(dir2) {
     Ok(entries) => { let n: i64 = 0;
-let __bw_out_buf: Vec<u8> = rsa_buf_new();
+let __bw_out_buf: Vec<u64> = Vec::new();
 let __bw_out_pos: i64 = 0;
+let __bw_out_cap: i64 = 0;
 for __m3_e_idx in 0..len(entries) {
     let e = entries[__m3_e_idx];
     let entry_name = format("{}", e.name);
     if is_hidden_name(Str { ptr: STR_PTR(STRING_BUF_AS_STR(entry_name)) as u64, len: STR_LEN(STRING_BUF_AS_STR(entry_name)) }) {
     } else if (e.kind == 2) {
-        rsa_buf_flush(&__bw_out_buf, &__bw_out_pos);
+        rsa_buf_flush(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap);
         let p = format("{}", e.path);
         n = (n + list_dir(Str { ptr: STR_PTR(STRING_BUF_AS_STR(p)) as u64, len: STR_LEN(STRING_BUF_AS_STR(p)) }, err));
     } else if (e.kind == 1) {
         let __s05_view_2 = format("{}", format("{}", e.path));
-        rsa_buf_write_ln(&__bw_out_buf, &__bw_out_pos, Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_2)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_2)) });
+        rsa_buf_write_ln(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap, Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_2)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_2)) });
         n = (n + 1);
     };
 }
-rsa_buf_flush(&__bw_out_buf, &__bw_out_pos);
+rsa_buf_flush(&__bw_out_buf, &__bw_out_pos, &__bw_out_cap);
 return n;
 },
     Err(e) => { println("{}", format("sagrep: {}: error {}", name, e));
@@ -1480,7 +1629,10 @@ fn move_one(from: &Vec<Str>, to: &Vec<Str>) -> i32 {
     match from.pop() {
     Some(x) => { to.push(x);
 },
-    None => { println("{}", format(""));
+    None => { let __s05_view_0_buf: Vec<u64> = rsa_out_begin();
+let __s05_view_0_pos: i64 = 0;
+rsa_out_copy_ln(&__s05_view_0_buf, &__s05_view_0_pos, Str { ptr: STR_PTR("") as u64, len: STR_LEN("") });
+rsa_out_flush(&__s05_view_0_buf, &__s05_view_0_pos);
 },
 };
     return 0;
@@ -1522,7 +1674,10 @@ fn main() -> i32 {
     while (rev.len() > 0) {
         let code: i64 = process_one(&rev, &state, &pattern_box, &files);
         if (code != 0) {
-            println("{}", format("sagrep: unsupported option"));
+            let __s05_view_0_buf: Vec<u64> = rsa_out_begin();
+            let __s05_view_0_pos: i64 = 0;
+            rsa_out_copy_ln(&__s05_view_0_buf, &__s05_view_0_pos, Str { ptr: STR_PTR("sagrep: unsupported option") as u64, len: STR_LEN("sagrep: unsupported option") });
+            rsa_out_flush(&__s05_view_0_buf, &__s05_view_0_pos);
             return usage();
         };
     }
@@ -1535,8 +1690,8 @@ fn main() -> i32 {
         };
         let dir_files: Str = match pattern_box.pop() {
     Some(d) => { d },
-    None => { let __s05_view_0 = format("{}", "");
-id_str(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_0)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_0)) }) },
+    None => { let __s05_view_1 = format("{}", "");
+id_str(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_1)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_1)) }) },
 };
         let err_files: i64 = 0;
         let n_files: i64 = list_dir(dir_files, &err_files);
@@ -1553,12 +1708,15 @@ id_str(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_0)) as u64, len: STR_LEN(
     };
     let pattern: Str = match pattern_box.pop() {
     Some(p) => { p },
-    None => { let __s05_view_1 = format("{}", "");
-id_str(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_1)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_1)) }) },
+    None => { let __s05_view_2 = format("{}", "");
+id_str(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_2)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_2)) }) },
 };
     let pattern_raw = format("{}", pattern);
     if (str_len(Str { ptr: STR_PTR(STRING_BUF_AS_STR(pattern_raw)) as u64, len: STR_LEN(STRING_BUF_AS_STR(pattern_raw)) }) == 0) {
-        println("{}", format("sagrep: empty pattern"));
+        let __s05_view_3_buf: Vec<u64> = rsa_out_begin();
+        let __s05_view_3_pos: i64 = 0;
+        rsa_out_copy_ln(&__s05_view_3_buf, &__s05_view_3_pos, Str { ptr: STR_PTR("sagrep: empty pattern") as u64, len: STR_LEN("sagrep: empty pattern") });
+        rsa_out_flush(&__s05_view_3_buf, &__s05_view_3_pos);
         return 2;
     };
     let show_numbers: bool = ((state & 1) != 0);
@@ -1570,15 +1728,15 @@ id_str(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_1)) as u64, len: STR_LEN(
     };
     let default_operand: bool = false;
     if (if (files.len() == 0) { ((state & 16) != 0) } else { false }) {
-        let __s05_view_2 = format("{}", ".");
-        files.push(id_str(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_2)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_2)) }));
+        let __s05_view_4 = format("{}", ".");
+        files.push(id_str(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_4)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_4)) }));
         default_operand = true;
     };
     let total_hits: i64 = 0;
     let had_error: bool = false;
     if (files.len() == 0) {
-        let __s05_view_3 = format("{}", "(standard input)");
-        let h_stdin: i64 = scan_result(rsa_stdin_read_to_string(), Str { ptr: STR_PTR(STRING_BUF_AS_STR(pattern_raw)) as u64, len: STR_LEN(STRING_BUF_AS_STR(pattern_raw)) }, Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_3)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_3)) }, false, show_numbers, count_only, list_only, ignore_case);
+        let __s05_view_5 = format("{}", "(standard input)");
+        let h_stdin: i64 = scan_result(rsa_stdin_read_to_string(), Str { ptr: STR_PTR(STRING_BUF_AS_STR(pattern_raw)) as u64, len: STR_LEN(STRING_BUF_AS_STR(pattern_raw)) }, Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_5)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_5)) }, false, show_numbers, count_only, list_only, ignore_case);
         if (h_stdin < 0) {
             had_error = true;
         } else {
